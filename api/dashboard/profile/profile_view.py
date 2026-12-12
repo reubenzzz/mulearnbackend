@@ -1,6 +1,9 @@
 from datetime import datetime, timedelta
 from io import BytesIO
 
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiResponse
+from drf_spectacular.types import OpenApiTypes
+from rest_framework import serializers as s
 import qrcode
 import requests
 from django.conf import settings
@@ -12,9 +15,11 @@ from PIL import Image
 from rest_framework.views import APIView
 from django.db.models import Sum
 from django.core.cache import cache
+from db.user import Role, UserRoleLink
+
 from django.utils.timezone import now
 
-from db.organization import UserOrganizationLink
+from db.organization import UserOrganizationLink, Department
 from db.task import InterestGroup, KarmaActivityLog, Level, UserIgLink, UserLvlLink
 from db.user import (
     Role,
@@ -44,9 +49,32 @@ from .profile_serializer import UserTermSerializer
 class UserProfileEditView(APIView):
     authentication_classes = [CustomizePermission]
 
+    @staticmethod
+    def _get_user(user_id):
+        """Fetch the user with all data needed by UserProfileEditSerializer
+        pre-loaded in a single query set, avoiding per-call SQL round-trips
+        for communities and department inside to_representation."""
+        return (
+            User.objects
+            .select_related('district__zone__state__country')
+            .prefetch_related(
+                Prefetch(
+                    'user_organization_link_user',
+                    queryset=UserOrganizationLink.objects.select_related('department'),
+                )
+            )
+            .filter(id=user_id)
+            .first()
+        )
+
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Retrieve User Profile Edit.",
+        responses={200: profile_serializer.UserProfileEditSerializer},
+    )
     def get(self, request):
         user_id = JWTUtils.fetch_user_id(request)
-        user = User.objects.filter(id=user_id).first()
+        user = self._get_user(user_id)
 
         if not user:
             return CustomResponse(
@@ -57,9 +85,19 @@ class UserProfileEditView(APIView):
 
         return CustomResponse(response=serializer.data).get_success_response()
 
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Partially update User Profile Edit.",
+        responses={200: profile_serializer.UserProfileEditSerializer},
+    )
     def patch(self, request):
         user_id = JWTUtils.fetch_user_id(request)
-        user = User.objects.get(id=user_id)
+        user = self._get_user(user_id)
+
+        if not user:
+            return CustomResponse(
+                general_message="User Not Exists"
+            ).get_failure_response()
 
         serializer = profile_serializer.UserProfileEditSerializer(
             user, data=request.data, partial=True
@@ -67,6 +105,10 @@ class UserProfileEditView(APIView):
 
         if serializer.is_valid():
             serializer.save()
+
+            # Re-fetch to reflect any updates made by save() (e.g. district FK).
+            user = self._get_user(user_id)
+            serializer = profile_serializer.UserProfileEditSerializer(user, many=False)
 
             DiscordWebhooks.general_updates(
                 WebHookCategory.USER_NAME.value,
@@ -78,6 +120,9 @@ class UserProfileEditView(APIView):
 
         return CustomResponse(response=serializer.errors).get_failure_response()
 
+    @extend_schema(tags=['Dashboard - Profile'], description="Delete User Profile Edit.",
+        responses={200: profile_serializer.UserProfileEditSerializer},
+    )
     def delete(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         user = User.objects.get(id=user_id).delete()
@@ -87,30 +132,167 @@ class UserProfileEditView(APIView):
         ).get_success_response()
 
 
+class UserProfileCoverView(APIView):
+    authentication_classes = [CustomizePermission]
+
+    MAX_COVER_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve User Profile Cover.",
+        responses={200: profile_serializer.UserProfileSerializer},
+    )
+    def get(self, request):
+        user_id = JWTUtils.fetch_user_id(request)
+        user = User.objects.filter(id=user_id).first()
+
+        if not user:
+            return CustomResponse(
+                general_message="User not found"
+            ).get_failure_response()
+
+        return CustomResponse(
+            response={"cover_pic": user.cover_pic}
+        ).get_success_response()
+
+    @extend_schema(tags=['Dashboard - Profile'], description="Create User Profile Cover.",
+        responses={200: profile_serializer.UserProfileSerializer},
+    )
+    def post(self, request):
+        user_id = JWTUtils.fetch_user_id(request)
+        user = User.objects.filter(id=user_id).first()
+
+        if not user:
+            return CustomResponse(
+                general_message="User not found"
+            ).get_failure_response()
+
+        cover = request.FILES.get("cover")
+
+        if cover is None:
+            return CustomResponse(
+                general_message="No cover image provided"
+            ).get_failure_response()
+
+        if not cover.content_type.startswith("image/"):
+            return CustomResponse(
+                general_message="Expected an image file"
+            ).get_failure_response()
+
+        if cover.size > self.MAX_COVER_SIZE_BYTES:
+            return CustomResponse(
+                general_message="Cover image must be under 5 MB"
+            ).get_failure_response()
+
+        fs = FileSystemStorage()
+        filename = f"user/cover/{user_id}.png"
+
+        if fs.exists(filename):
+            fs.delete(filename)
+
+        fs.save(filename, cover)
+        uploaded_url = user.cover_pic
+
+        return CustomResponse(
+            response={"cover_pic": uploaded_url}
+        ).get_success_response()
+
+    @extend_schema(tags=['Dashboard - Profile'], description="Delete User Profile Cover.",
+        responses={200: profile_serializer.UserProfileSerializer},
+    )
+    def delete(self, request):
+        user_id = JWTUtils.fetch_user_id(request)
+        user = User.objects.filter(id=user_id).first()
+
+        if not user:
+            return CustomResponse(
+                general_message="User not found"
+            ).get_failure_response()
+
+        fs = FileSystemStorage()
+        filename = f"user/cover/{user_id}.png"
+
+        if not fs.exists(filename):
+            return CustomResponse(
+                general_message="No cover image found"
+            ).get_failure_response()
+
+        fs.delete(filename)
+
+        return CustomResponse(
+            general_message="Cover image removed successfully"
+        ).get_success_response()
+
+
 class UserIgEditView(APIView):
     authentication_classes = [CustomizePermission]
 
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Retrieve User Ig Edit.",
+        responses={200: profile_serializer.UserIgListSerializer},
+    )
     def get(self, request):
         user_id = JWTUtils.fetch_user_id(request)
 
-        user_ig = InterestGroup.objects.filter(user_ig_link_ig__user_id=user_id).all()
+        user_ig = InterestGroup.objects.filter(user_ig_link_ig__user_id=user_id,
+    user_ig_link_ig__is_active=True,
+    user_ig_link_ig__assignment_type=UserIgLink.AssignmentType.LEARNER).all()
 
         serializer = profile_serializer.UserIgListSerializer(user_ig, many=True)
 
         return CustomResponse(response=serializer.data).get_success_response()
 
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Partially update User Ig Edit.",
+        responses={200: profile_serializer.UserIgEditSerializer},
+    )
     def patch(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         user = User.objects.get(id=user_id)
 
+        old_ig_links = list(user.user_ig_link_user.all())
+        old_ig_ids = set(link.ig_id for link in old_ig_links)
+        old_role_links = list(user.user_role_link_user.all())
+        old_role_ids = set(link.role_id for link in old_role_links)
+
         serializer = profile_serializer.UserIgEditSerializer(
-            user, data=request.data, partial=True
+            user, data=request.data
         )
 
         if not serializer.is_valid():
             return CustomResponse(response=serializer.errors).get_failure_response()
 
         serializer.save()
+        new_ig_links = list(user.user_ig_link_user.all())
+        new_ig_ids = set(link.ig_id for link in new_ig_links)
+
+        old_ig_roles = set()
+        for ig_id in old_ig_ids:
+            ig = InterestGroup.objects.filter(id=ig_id).first()
+            if ig:
+                role = Role.objects.filter(title=ig.name).first()
+                if role:
+                    old_ig_roles.add(role.id)
+        UserRoleLink.objects.filter(user=user, role_id__in=old_ig_roles).delete()
+
+
+        new_ig_roles = set()
+        for ig_id in new_ig_ids:
+            ig = InterestGroup.objects.filter(id=ig_id).first()
+            if ig:
+                role = Role.objects.filter(title=ig.name).first()
+                if role:
+                    new_ig_roles.add(role.id)
+
+        for role_id in new_ig_roles:
+            if not UserRoleLink.objects.filter(user=user, role_id=role_id).exists():
+                UserRoleLink.objects.create(
+                    user=user,
+                    role_id=role_id,
+                    created_by=user,
+                    verified=True,
+                )
+
         DiscordWebhooks.general_updates(
             WebHookCategory.USER.value,
             WebHookActions.UPDATE.value,
@@ -122,7 +304,18 @@ class UserIgEditView(APIView):
 
 
 class UserProfileAPI(APIView):
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Retrieve User Profile.",
+        responses={200: profile_serializer.UserProfileSerializer},
+    )
     def get(self, request, muid=None):
+        if not muid:
+            JWTUtils.is_jwt_authenticated(request)
+            user_muid = JWTUtils.fetch_muid(request)
+        else:
+            user_muid = muid
+
         user = (
             User.objects.prefetch_related(
                 Prefetch(
@@ -133,30 +326,29 @@ class UserProfileAPI(APIView):
                 ),
                 Prefetch(
                     "user_role_link_user",
-                    queryset=UserRoleLink.objects.select_related("role").filter(
-                        verified=True
-                    ),
-                    to_attr="verified_roles",
+                    queryset=UserRoleLink.objects.select_related("role"),
+                    to_attr="prefetched_roles",
                 ),
                 Prefetch(
                     "user_ig_link_user",
                     queryset=UserIgLink.objects.select_related("ig"),
                 ),
             )
-            .select_related("wallet_user")
-            .get(muid=muid or JWTUtils.fetch_muid(request))
+            # Everything the serializer reads through a one-to-one: level name
+            # and is_public each cost a separate query without these.
+            .select_related(
+                "wallet_user", "user_lvl_link_user__level", "user_settings_user"
+            )
+            .get(muid=user_muid)
         )
 
         if muid:
-            user_settings = UserSettings.objects.filter(user_id=user).first()
-
-            if not user_settings.is_public:
+            # Already loaded by select_related above.
+            user_settings = getattr(user, "user_settings_user", None)
+            if not user_settings or not user_settings.is_public:
                 return CustomResponse(
                     general_message="Private Profile"
                 ).get_failure_response()
-
-        else:
-            JWTUtils.is_jwt_authenticated(request)
 
         serializer = profile_serializer.UserProfileSerializer(user, many=False)
 
@@ -164,6 +356,11 @@ class UserProfileAPI(APIView):
 
 
 class UserLogAPI(APIView):
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Retrieve User Log.",
+        responses={200: profile_serializer.UserLogSerializer},
+    )
     def get(self, request, muid=None):
         if muid is not None:
             user = User.objects.filter(muid=muid).first()
@@ -185,9 +382,12 @@ class UserLogAPI(APIView):
             JWTUtils.is_jwt_authenticated(request)
             user_id = JWTUtils.fetch_user_id(request)
 
+        # The response is the whole approved log (the frontend does not page
+        # it), so only the three columns the serializer reads are loaded.
         karma_activity_log = (
             KarmaActivityLog.objects.filter(user=user_id, appraiser_approved=True)
             .select_related("task")
+            .only("karma", "created_at", "task__title")
             .order_by("-created_at")
         )
 
@@ -204,6 +404,11 @@ class UserLogAPI(APIView):
 class ShareUserProfileAPI(APIView):
     authentication_classes = [CustomizePermission]
 
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Update Share User Profile.",
+        responses={200: profile_serializer.ShareUserProfileUpdateSerializer},
+    )
     def put(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         user_settings = UserSettings.objects.filter(user_id=user_id).first()
@@ -234,6 +439,9 @@ class ShareUserProfileAPI(APIView):
 
     # function for generating profile qr code
 
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve Share User Profile.",
+        responses={200: profile_serializer.ShareUserProfileUpdateSerializer},
+    )
     def get(self, request, uuid=None):
         fs = FileSystemStorage()
         if uuid is not None:
@@ -253,23 +461,17 @@ class ShareUserProfileAPI(APIView):
             user_uuid = JWTUtils.fetch_user_id(request)
             data = f"{settings.FR_DOMAIN_NAME}/profile/{user_uuid}"
 
-            qr = qrcode.QRCode(
-                version=1,
-                error_correction=qrcode.constants.ERROR_CORRECT_H,
-                box_size=10,
-                border=4,
-            )
-            qr.add_data(data)
-            qr.make(fit=True)
-
-            img = qr.make_image(fill_color="black", back_color="white")
-
+            # (A first QR image used to be rendered here and then discarded;
+            # only the logo version below is saved.)
             logo_url = (
                 f"{settings.FR_DOMAIN_NAME}/favicon.ico/"  # Replace with your logo URL
             )
-            logo_response = requests.get(logo_url)
+            try:
+                logo_response = requests.get(logo_url, timeout=(3, 10))
+            except requests.exceptions.RequestException:
+                logo_response = None
 
-            if logo_response.status_code == 200:
+            if logo_response is not None and logo_response.status_code == 200:
                 logo_image = Image.open(BytesIO(logo_response.content))
             else:
                 return CustomResponse(
@@ -310,6 +512,11 @@ class ShareUserProfileAPI(APIView):
 
 
 class UserLevelsAPI(APIView):
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Retrieve User Levels.",
+        responses={200: profile_serializer.UserLevelSerializer},
+    )
     def get(self, request, muid=None):
         if muid is not None:
             user = User.objects.filter(muid=muid).first()
@@ -340,13 +547,20 @@ class UserLevelsAPI(APIView):
 
 
 class UserRankAPI(APIView):
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Retrieve User Rank.",
+        responses={200: profile_serializer.UserRankSerializer},
+    )
     def get(self, request, muid):
-        user = User.objects.filter(muid=muid).first()
+        user = User.objects.filter(muid=muid).select_related("wallet_user").first()
 
         if user is None:
             return CustomResponse(general_message="Invalid muid").get_failure_response()
 
-        roles = [role.role.title for role in UserRoleLink.objects.filter(user=user)]
+        roles = list(
+            UserRoleLink.objects.filter(user=user).values_list("role__title", flat=True)
+        )
 
         serializer = profile_serializer.UserRankSerializer(
             user, many=False, context={"roles": roles}
@@ -355,6 +569,9 @@ class UserRankAPI(APIView):
 
 
 class GetSocialsAPI(APIView):
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve Get Socials.",
+        responses={200: profile_serializer.LinkSocials},
+    )
     def get(self, request, muid=None):
         if muid is not None:
             user = User.objects.filter(muid=muid).first()
@@ -385,6 +602,9 @@ class GetSocialsAPI(APIView):
 class SocialsAPI(APIView):
     authentication_classes = [CustomizePermission]
 
+    @extend_schema(tags=['Dashboard - Profile'], description="Update Socials.",
+        responses={200: OpenApiResponse(description="Success")},
+    )
     def put(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         social_instance = Socials.objects.filter(user_id=user_id).first()
@@ -394,6 +614,13 @@ class SocialsAPI(APIView):
         )
 
         if serializer.is_valid():
+            if serializer.instance is None:
+                # Accounts created outside registration have no socials row;
+                # without one, save() falls into create() with no user and
+                # fails on the NOT NULL user_id.
+                serializer.instance = Socials.objects.create(
+                    user_id=user_id, created_by_id=user_id, updated_by_id=user_id
+                )
             serializer.save()
 
             return CustomResponse(
@@ -406,6 +633,9 @@ class SocialsAPI(APIView):
 class ResetPasswordAPI(APIView):
     authentication_classes = [CustomizePermission]
 
+    @extend_schema(tags=['Dashboard - Profile'], description="Create Reset Password.",
+        responses={200: OpenApiResponse(description="Success")},
+    )
     def post(self, request):
         user_muid = JWTUtils.fetch_muid(request)
         user = User.objects.filter(muid=user_muid).first()
@@ -437,6 +667,9 @@ class ResetPasswordAPI(APIView):
 
 
 class QrcodeRetrieveAPI(APIView):
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve Qrcode Retrieve.",
+        responses={200: profile_serializer.UserShareQrcode},
+    )
     def get(self, request, uuid):
         try:
             user = User.objects.prefetch_related().get(
@@ -463,16 +696,29 @@ class QrcodeRetrieveAPI(APIView):
 
 
 class BadgesAPI(APIView):
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve Badges.",
+        responses={200: inline_serializer("ProfileBadgesResponse", fields={
+            "full_name": s.CharField(),
+            "completed_tasks": s.ListField(child=s.CharField()),
+        })},
+    )
     def get(self, request, muid):
         try:
             user = User.objects.get(muid=muid)
             hastags = TFPTasksHashtags.get_all_values()
             response_data = {"full_name": user.full_name, "completed_tasks": []}
+            # One query for all hashtags (was one per hashtag). For each
+            # hashtag the lowest-id log wins, the row .first() returned.
+            first_title = {}
+            for tag, title in (
+                KarmaActivityLog.objects.filter(user=user, task__hashtag__in=hastags)
+                .order_by("pk")
+                .values_list("task__hashtag", "task__title")
+            ):
+                first_title.setdefault(tag, title)
             for tag in hastags:
-                if log := KarmaActivityLog.objects.filter(
-                    user=user, task__hashtag=tag
-                ).first():
-                    response_data["completed_tasks"].append(log.task.title)
+                if tag in first_title:
+                    response_data["completed_tasks"].append(first_title[tag])
             return CustomResponse(response=response_data).get_success_response()
         except User.DoesNotExist:
             return CustomResponse(
@@ -481,7 +727,27 @@ class BadgesAPI(APIView):
 
 
 class UsertermAPI(APIView):
+    # Security audit (M13): login required, and a user may only read or approve
+    # their own terms. The muid stays in the URL for compatibility but must
+    # match the token's muid.
+    permission_classes = [CustomizePermission]
+
+    @staticmethod
+    def _not_self(request, muid):
+        if muid != JWTUtils.fetch_muid(request):
+            return CustomResponse(
+                general_message="You can only manage your own user terms."
+            ).get_unauthorized_response()
+        return None
+
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Create Userterm.",
+        responses={200: UserTermSerializer},
+    )
     def post(self, request, muid):
+        if denied := self._not_self(request, muid):
+            return denied
         try:
             user = User.objects.get(muid=muid)
         except User.DoesNotExist:
@@ -513,7 +779,12 @@ class UsertermAPI(APIView):
                 return CustomResponse(response=response_data).get_failure_response()
         return CustomResponse(response="Invalid data provided").get_failure_response()
 
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve Userterm.",
+        responses={200: UserTermSerializer},
+    )
     def get(self, request, muid):
+        if denied := self._not_self(request, muid):
+            return denied
         try:
             user = User.objects.get(muid=muid)
         except User.DoesNotExist:
@@ -536,12 +807,20 @@ class UsertermAPI(APIView):
             return CustomResponse(response=response_data).get_failure_response()
 
 
-from datetime import datetime, timedelta
-from django.db.models import Sum
-from rest_framework.views import APIView
-
-
 class KarmaFeedAPI(APIView):
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve Karma Feed.",
+        responses={200: inline_serializer("ProfileKarmaFeedResponse", fields={
+            "top_user": inline_serializer("ProfileKarmaFeedTopUser", fields={
+                "karma": s.IntegerField(),
+                "full_name": s.CharField(allow_null=True),
+                "muid": s.CharField(allow_null=True),
+            }),
+            "top_college": inline_serializer("ProfileKarmaFeedTopCollege", fields={
+                "karma": s.IntegerField(),
+                "name": s.CharField(allow_null=True),
+            }),
+        })},
+    )
     def get(self, request):
         today = datetime.now().date()
 
@@ -623,6 +902,9 @@ class KarmaFeedAPI(APIView):
 class UserLevelFeedAPI(APIView):
     permission_classes = [CustomizePermission]
 
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve User Level Feed.",
+        responses={200: profile_serializer.UserLevelSerializer},
+    )
     def get(self, request):
         if not JWTUtils.is_jwt_authenticated(request):
             return CustomResponse(general_message="Unauthorized").get_failure_response()
@@ -634,23 +916,31 @@ class UserLevelFeedAPI(APIView):
             .order_by("-created_at")
             .first()
         )
-        user_karma = (
-            KarmaActivityLog.objects.select_related("task")
-            .filter(
-                user_id=user_id,
-                appraiser_approved=True,
-                task__level_id=user_level.get("level_id"),
-            )
-            .annotate(total_karma=Sum("karma"))
-            .values("total_karma")
-            .first()
-        )
+        if not user_level:
+            # User has not been assigned a level yet (no UserLvlLink row).
+            # Return neutral defaults instead of dereferencing None.
+            return CustomResponse(
+                response={
+                    "level_order": 0,
+                    "level_name": "",
+                    "level_karma": 0,
+                    "user_karma": 0,
+                }
+            ).get_success_response()
+        # aggregate(), not annotate(): annotating each log row with Sum("karma")
+        # groups by row, so .first() returned one row's karma instead of the
+        # total earned at this level.
+        user_karma = KarmaActivityLog.objects.filter(
+            user_id=user_id,
+            appraiser_approved=True,
+            task__level_id=user_level.get("level_id"),
+        ).aggregate(total_karma=Sum("karma"))
         return CustomResponse(
             response={
                 "level_order": user_level.get("level__level_order"),
                 "level_name": user_level.get("level__name"),
                 "level_karma": user_level.get("level__karma"),
-                "user_karma": user_karma.get("total_karma", 0) if user_karma else 0,
+                "user_karma": user_karma.get("total_karma") or 0,
             }
         ).get_success_response()
 
@@ -658,6 +948,16 @@ class UserLevelFeedAPI(APIView):
 class UserPreferencesAPI(APIView):
     authentication_classes = [CustomizePermission]
 
+    @extend_schema(tags=['Dashboard - Profile'], description="Retrieve User Preferences.",
+        responses={200: inline_serializer("ProfileUserPreferencesResponse", fields={
+            "domains": s.ListField(child=s.CharField()),
+            "endgoals": s.ListField(child=s.CharField()),
+            "orgs": s.ListField(child=inline_serializer("ProfileUserPreferencesOrg", fields={
+                "id": s.CharField(allow_null=True),
+                "name": s.CharField(allow_null=True),
+            })),
+        })},
+    )
     def get(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         domains = UserDomains.objects.filter(user_id=user_id).values_list(
@@ -689,6 +989,11 @@ class UserPreferencesAPI(APIView):
             }
         ).get_success_response()
 
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Partially update User Preferences.",
+        responses={200: OpenApiResponse(description="Success")},
+    )
     def patch(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         user_settings = UserSettings.objects.filter(user_id=user_id).first()
@@ -713,6 +1018,11 @@ class UserPreferencesAPI(APIView):
 
     
 class UserPermuteAPI(APIView):
+    @extend_schema(
+        tags=['Dashboard - Profile'],
+        description="Retrieve User Permute.",
+        responses={200: profile_serializer.UserPermuteSerializer},
+    )
     def get(self, request, muid):
         user = User.objects.prefetch_related("user_domains", "user_organization_link_user__org").filter(muid=muid).first()
         if user is None:

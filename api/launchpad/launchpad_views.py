@@ -7,7 +7,7 @@ from django.db.models import Sum, Max, Prefetch, F, OuterRef, Subquery, IntegerF
 from rest_framework.views import APIView
 from django.core.files.storage import FileSystemStorage
 from decouple import config as decouple_config
-from utils.permission import role_required
+from utils.permission import has_role, role_required
 from utils.types import RoleType
 from .serializers import (
     LaunchpadJobTaskSerializer, LaunchpadLeaderBoardSerializer, LaunchpadParticipantsSerializer, LaunchpadUserListSerializer,
@@ -18,7 +18,7 @@ from api.dashboard.profile.profile_serializer import (
     UserProfileSerializer, LinkSocials, UserLevelSerializer, UserLogSerializer,
 )
 from utils.response import CustomResponse
-from utils.utils import CommonUtils, ImportCSV
+from utils.utils import CommonUtils, ImportCSV, ranks_for_users
 from utils.types import LaunchPadLevels, LaunchPadRoles
 from utils.permission import JWTUtils
 from db.user import User, UserRoleLink, Role, Socials
@@ -30,16 +30,20 @@ from db.launchpad import LaunchPadUsers, LaunchPadUserCollegeLink, LaunchPad , L
 from rest_framework import status
 from db.launchpad import LaunchpadCompanies, LaunchpadRecruiters, LaunchpadJobs , LaunchpadJobTasks
 from .serializers import LaunchpadCompaniesSerializer, LaunchpadRecruiterSerializer, LaunchpadJobsSerializer, EligibleStudentSerializer
+from .serializers import college_link, karma_distributions, student_org_links_prefetch
 from django.contrib.auth.hashers import make_password, check_password
 from django.db import IntegrityError
 from utils.permission import CustomizePermission
 from utils.response import CustomResponse
-from utils.launchpad_permission import LaunchpadJWTPermission
+from utils.launchpad_permission import LaunchpadJWTPermission, LaunchpadJWTUtils, MainOrLaunchpadJWTAuthentication
 from typing import List
 from django.core.mail import send_mail, EmailMessage
 from django.template.loader import render_to_string
 import decouple
 import secrets
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiResponse
+from rest_framework import serializers as s
+from utils.schema_utils import CustomResponseSerializer
 
 
 def send_template_mail(context: dict, subject: str, address: List[str], attachment: str = None):
@@ -80,6 +84,53 @@ def send_template_mail(context: dict, subject: str, address: List[str], attachme
         email.send()
         
 
+
+# ── Contact-detail visibility ────────────────────────────────────────────
+# Company/recruiter emails and phones, and leaderboard emails, are shown only
+# to the company itself, its own recruiters, or a verified main-app Admin.
+# Everyone else still gets the rest of the record, with contacts set to None.
+
+def _launchpad_viewer(request):
+    """(user_type, id, company_id) for a valid Launchpad access token, else None.
+    A recruiter's company is read from the database, not trusted from the token."""
+    try:
+        _, payload = LaunchpadJWTUtils.is_jwt_authenticated(request)
+    except Exception:
+        return None
+    user_type, viewer_id = payload.get("user_type"), payload.get("id")
+    if not viewer_id:
+        return None
+    if user_type == "company":
+        if not LaunchpadCompanies.objects.filter(id=viewer_id).exists():
+            return None
+        return user_type, viewer_id, viewer_id
+    if user_type == "recruiter":
+        company_id = (
+            LaunchpadRecruiters.objects.filter(id=viewer_id)
+            .values_list("company_id", flat=True)
+            .first()
+        )
+        if not company_id:
+            return None
+        return user_type, viewer_id, company_id
+    return None
+
+
+def _is_main_admin(request):
+    return has_role(request, [RoleType.ADMIN.value])
+
+
+def _can_see_company_contacts(request, company_id):
+    viewer = _launchpad_viewer(request)
+    if viewer and company_id and viewer[2] == company_id:
+        return True
+    return _is_main_admin(request)
+
+
+def _can_see_leaderboard_emails(request):
+    return _launchpad_viewer(request) is not None or _is_main_admin(request)
+
+
 def get_current_utc_time():
     from django.utils import timezone
     return timezone.now()
@@ -115,7 +166,46 @@ def generate_launchpad_jwt(user, user_type):
     return access_token, refresh_token
 
 
+import json
+
+# Public launchpad boards are cached for this long (fixed keys, no parameters).
+LAUNCHPAD_BOARD_TTL = 60 * 5
+
+APPLICATION_STATUSES = ["invited", "applied", "interview_scheduled", "accepted", "rejected", "withdrawn"]
+
+
+def work_ranks_for_karma(karma_values):
+    """
+    {karma: rank} where rank = 1 + wallets of users interested in work with
+    more karma. One conditional count for all of a page's karma values (it
+    was one COUNT over the wallet table per row).
+    """
+    distinct = sorted(set(karma_values))
+    if not distinct:
+        return {}
+    counts = Wallet.objects.filter(user__interested_in_work=True).aggregate(**{
+        f"k{i}": Count("id", filter=Q(karma__gt=karma)) for i, karma in enumerate(distinct)
+    })
+    return {karma: counts[f"k{i}"] + 1 for i, karma in enumerate(distinct)}
+
+
+def status_counts(applications, **extra):
+    """`total` plus one count per application status (and any `extra`
+    aggregates) in one query, instead of one COUNT each."""
+    return applications.aggregate(
+        total=Count("id"),
+        **{status: Count("id", filter=Q(status=status)) for status in APPLICATION_STATUSES},
+        **extra,
+    )
+
+
 class RegisterCompanyAPI(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Register Company.",
+        request=LaunchpadCompaniesSerializer,
+        responses={200: LaunchpadCompaniesSerializer},
+    )
     def post(self, request):
         required_fields = ['name', 'username']
         for field in required_fields:
@@ -175,6 +265,19 @@ class CompanyListAPI(APIView):
     authentication_classes = [CustomizePermission]
 
     @role_required([RoleType.ADMIN.value])
+    @extend_schema(tags=['Launchpad'], description="Retrieve Company List.",
+        responses={200: inline_serializer("LaunchpadCompanyListResponse", fields={
+            "id": s.CharField(),
+            "name": s.CharField(),
+            "poc_name": s.CharField(allow_null=True),
+            "poc_email": s.CharField(allow_null=True),
+            "poc_phone": s.CharField(allow_null=True),
+            "website": s.CharField(allow_null=True),
+            "description": s.CharField(allow_null=True),
+            "address": s.CharField(allow_null=True),
+            "is_verified": s.BooleanField(),
+        })},
+    )
     def get(self, request):
       companies = LaunchpadCompanies.objects.all()
       data = [
@@ -196,10 +299,15 @@ class CompanyListAPI(APIView):
     ).get_success_response()
 
 class CompanyListVerifiedAPI(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve Company List Verified.",
+        responses={200: LaunchpadCompanyPublicSerializer},
+    )
     def get(self, request):
-        companies = LaunchpadCompanies.objects.filter(is_verified=True)
+        companies = list(LaunchpadCompanies.objects.filter(is_verified=True))
 
-        if not companies.exists():
+        if not companies:
             return CustomResponse(
                 general_message="No verified companies found."
             ).get_failure_response()
@@ -213,6 +321,12 @@ class CompanyListVerifiedAPI(APIView):
 
 class RegisterRecruiterAPI(APIView):
   authentication_classes = [LaunchpadJWTPermission]
+  @extend_schema(
+      tags=['Launchpad'],
+      description="Create Register Recruiter.",
+      request=LaunchpadRecruiterSerializer,
+      responses={200: LaunchpadRecruiterSerializer},
+  )
   def post(self, request):
     print(request.auth)
     if request.auth["user_type"] != "company":
@@ -268,6 +382,12 @@ class RegisterRecruiterAPI(APIView):
 class AddJobAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Add Job.",
+        request=LaunchpadJobsSerializer,
+        responses={200: LaunchpadJobsSerializer},
+    )
     def post(self, request):
         if request.auth["user_type"] != "recruiter":
             return CustomResponse(general_message="Only recruiters can add jobs.").get_failure_response()
@@ -380,6 +500,9 @@ class AddJobAPI(APIView):
 
 class JobAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
+    @extend_schema(tags=['Launchpad'], description="Retrieve Job.",
+        responses={200: LaunchpadJobUpdateSerializer},
+    )
     def get(self, request, job_id):
         user_type = request.auth["user_type"]
         user_id = request.auth["id"]
@@ -435,6 +558,9 @@ class JobAPI(APIView):
                 general_message="Job not found."
             ).get_failure_response()
         
+    @extend_schema(tags=['Launchpad'], description="Update Job.",
+        responses={200: LaunchpadJobUpdateSerializer},
+    )
     def put(self, request, job_id):
         user_type = request.auth["user_type"]
         user_id = request.auth["id"]
@@ -513,6 +639,9 @@ class JobAPI(APIView):
                 general_message="Job update failed"
             ).get_failure_response()
         
+    @extend_schema(tags=['Launchpad'], description="Delete Job.",
+        responses={200: LaunchpadJobUpdateSerializer},
+    )
     def delete(self, request, job_id):
         user_type = request.auth["user_type"]
         user_id = request.auth["id"]
@@ -546,8 +675,16 @@ class JobAPI(APIView):
             ).get_failure_response()
         
 class ListJobsAPI(APIView):
-    authentication_classes = [CustomizePermission, LaunchpadJWTPermission]
+    # Serves main-app users and Launchpad companies/recruiters; each token is
+    # checked against its own family (security audit C2/H13).
+    authentication_classes = [MainOrLaunchpadJWTAuthentication]
     
+    @extend_schema(tags=['Launchpad'], description="Retrieve List Jobs.",
+        responses={200: inline_serializer("LaunchpadListJobsResponse", fields={
+            "jobs": s.ListField(child=s.DictField()),
+            "summary": s.DictField(),
+        })},
+    )
     def get(self, request):
         user_type = request.auth.get("user_type")
         user_id = request.auth.get("id")
@@ -558,7 +695,7 @@ class ListJobsAPI(APIView):
         
         if user_type == "recruiter":
             try:
-                recruiter = LaunchpadRecruiters.objects.get(id=user_id)
+                recruiter = LaunchpadRecruiters.objects.select_related("company").get(id=user_id)
                 jobs = jobs_query.filter(company_id=recruiter.company_id)
             except LaunchpadRecruiters.DoesNotExist:
                 return CustomResponse(general_message="Recruiter not found.").get_failure_response()
@@ -599,16 +736,11 @@ class ListJobsAPI(APIView):
             data.append(job_data)
         
         if user_type == "recruiter":
-            try:
-                recruiter = LaunchpadRecruiters.objects.get(id=user_id)
-                company_name = recruiter.company.name if recruiter.company else "Unknown Company"
-                total_company_jobs = len(data)
-                own_jobs = len([job for job in data if job['recruiter_id'] == user_id])
-                other_recruiters_jobs = total_company_jobs - own_jobs
-            except LaunchpadRecruiters.DoesNotExist:
-                company_name = "Unknown Company"
-                own_jobs = 0
-                other_recruiters_jobs = 0
+            # `recruiter` was loaded (with its company) above.
+            company_name = recruiter.company.name if recruiter.company else "Unknown Company"
+            total_company_jobs = len(data)
+            own_jobs = len([job for job in data if job['recruiter_id'] == user_id])
+            other_recruiters_jobs = total_company_jobs - own_jobs
                 
             summary = {
                 'total_jobs': len(data),
@@ -640,6 +772,12 @@ class ListJobsAPI(APIView):
 class VerifyTaskAPI(APIView):
     authentication_classes = [CustomizePermission]
     @role_required([RoleType.ADMIN.value])
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Verify Task.",
+        request=TaskVerificationSerializer,
+        responses={200: TaskVerificationSerializer},
+    )
     def post(self, request):
         serializer = TaskVerificationSerializer(data=request.data)
         
@@ -666,6 +804,18 @@ class VerifyTaskAPI(APIView):
             ).get_failure_response()
 
 class LoginCompanyAPI(APIView):
+    @extend_schema(tags=['Launchpad'], description="Create Login Company.",
+        responses={200: inline_serializer("LaunchpadLoginCompanyResponse", fields={
+            "id": s.CharField(),
+            "name": s.CharField(),
+            "username": s.CharField(),
+            "poc_name": s.CharField(allow_null=True),
+            "poc_email": s.CharField(allow_null=True),
+            "created_at": s.DateTimeField(),
+            "accessToken": s.CharField(),
+            "refreshToken": s.CharField(),
+        })},
+    )
     def post(self, request):
         data = request.data
         usernameOrEmail = data.get("username") or data.get("email")
@@ -700,6 +850,19 @@ class LoginCompanyAPI(APIView):
         }).get_success_response()
 
 class LoginRecruiterAPI(APIView):
+    @extend_schema(tags=['Launchpad'], description="Create Login Recruiter.",
+        responses={200: inline_serializer("LaunchpadLoginRecruiterResponse", fields={
+            "id": s.CharField(),
+            "name": s.CharField(),
+            "email": s.CharField(),
+            "phone": s.CharField(allow_null=True),
+            "role": s.CharField(allow_null=True),
+            "company_id": s.CharField(),
+            "created_at": s.DateTimeField(),
+            "accessToken": s.CharField(),
+            "refreshToken": s.CharField(),
+        })},
+    )
     def post(self, request):
         data = request.data
         emailOrPhone = data.get('email') or data.get('phone')
@@ -739,6 +902,24 @@ class LoginRecruiterAPI(APIView):
         }).get_success_response()
 
 class GetCompanyInfoAPI(APIView):
+    @extend_schema(tags=['Launchpad'], description="Create Get Company Info.",
+        responses={200: inline_serializer("LaunchpadCompanyInfoResponse", fields={
+            "id": s.CharField(),
+            "name": s.CharField(),
+            "username": s.CharField(),
+            "poc_name": s.CharField(allow_null=True),
+            "poc_role": s.CharField(allow_null=True),
+            "poc_email": s.CharField(allow_null=True),
+            "poc_phone": s.CharField(allow_null=True),
+            "website": s.CharField(allow_null=True),
+            "description": s.CharField(allow_null=True),
+            "address": s.CharField(allow_null=True),
+            "is_verified": s.BooleanField(),
+            "created_at": s.DateTimeField(),
+            "updated_at": s.DateTimeField(),
+            "recruiters": s.ListField(child=s.DictField()),
+        })},
+    )
     def post(self, request):
         company_id = request.data.get('company_id')
         if not company_id:
@@ -746,14 +927,15 @@ class GetCompanyInfoAPI(APIView):
         
         try:
             company = LaunchpadCompanies.objects.get(id=company_id)
+            show_contacts = _can_see_company_contacts(request, company.id)
             return CustomResponse(response={
                 'id': company.id,
                 'name': company.name,
                 'username': company.username,
                 'poc_name': company.poc_name,
                 'poc_role': company.poc_role,
-                'poc_email': company.poc_email,
-                'poc_phone': company.poc_phone,
+                'poc_email': company.poc_email if show_contacts else None,
+                'poc_phone': company.poc_phone if show_contacts else None,
                 'website': company.website,
                 'description': company.description,
                 'address': company.address,
@@ -764,8 +946,8 @@ class GetCompanyInfoAPI(APIView):
                     {
                         'id': recruiter.id,
                         'name': recruiter.name,
-                        'email': recruiter.email,
-                        'phone': recruiter.phone,
+                        'email': recruiter.email if show_contacts else None,
+                        'phone': recruiter.phone if show_contacts else None,
                         'role': recruiter.role,
                         'created_at': recruiter.created_at,
                         'updated_at': recruiter.updated_at
@@ -778,6 +960,19 @@ class GetCompanyInfoAPI(APIView):
             return CustomResponse(general_message="Company not found.").get_failure_response()
 
 class GetRecruiterInfoAPI(APIView):
+    @extend_schema(tags=['Launchpad'], description="Create Get Recruiter Info.",
+        responses={200: inline_serializer("LaunchpadRecruiterInfoResponse", fields={
+            "id": s.CharField(),
+            "name": s.CharField(),
+            "email": s.CharField(allow_null=True),
+            "phone": s.CharField(allow_null=True),
+            "role": s.CharField(allow_null=True),
+            "company_id": s.CharField(),
+            "company_name": s.CharField(allow_null=True),
+            "created_at": s.DateTimeField(),
+            "updated_at": s.DateTimeField(),
+        })},
+    )
     def post(self, request):
         recruiter_id = request.data.get('recruiter_id')
         if not recruiter_id:
@@ -785,11 +980,12 @@ class GetRecruiterInfoAPI(APIView):
         
         try:
             recruiter = LaunchpadRecruiters.objects.select_related('company').get(id=recruiter_id)
+            show_contacts = _can_see_company_contacts(request, recruiter.company_id)
             return CustomResponse(response={
                 'id': recruiter.id,
                 'name': recruiter.name,
-                'email': recruiter.email,
-                'phone': recruiter.phone,
+                'email': recruiter.email if show_contacts else None,
+                'phone': recruiter.phone if show_contacts else None,
                 'role': recruiter.role,
                 'company_id': recruiter.company_id,
                 'company_name': recruiter.company.name if recruiter.company else None,
@@ -801,6 +997,12 @@ class GetRecruiterInfoAPI(APIView):
 
 
 class RefreshTokenAPI(APIView):
+    @extend_schema(tags=['Launchpad'], description="Create Refresh Token.",
+        responses={200: inline_serializer("LaunchpadRefreshTokenResponse", fields={
+            "accessToken": s.CharField(),
+            "refreshToken": s.CharField(),
+        })},
+    )
     def post(self, request):
         refresh_token = request.data.get("refreshToken")
         if not refresh_token:
@@ -851,6 +1053,12 @@ class RefreshTokenAPI(APIView):
 class CompanyVerifyAPI(APIView):
     authentication_classes = [CustomizePermission]
     @role_required([RoleType.ADMIN.value])
+    @extend_schema(tags=['Launchpad'], description="Create Company Verify.",
+        responses={200: inline_serializer("LaunchpadCompanyVerifyResponse", fields={
+            "company_name": s.CharField(),
+            "message": s.CharField(),
+        })},
+    )
     def post(self, request):
         company_id = request.data.get('company_id')
         if not company_id:
@@ -887,6 +1095,11 @@ class CompanyVerifyAPI(APIView):
 class ListLaunchpadStudentsAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve List Launchpad Students.",
+        responses={200: EligibleStudentSerializer},
+    )
     def get(self, request, job_id):
         user_type = request.auth["user_type"]
         if user_type not in ["recruiter", "company"]:
@@ -972,7 +1185,7 @@ class ListLaunchpadStudentsAPI(APIView):
                     'wallet_user', 'user_lvl_link_user__level'
                 ).prefetch_related(
                     'user_ig_link_user__ig',
-                    'user_organization_link_user__org',
+                    student_org_links_prefetch(prefix=""),
                     'user_role_link_user__role'
                 ).distinct().annotate(
                     user_id=F("id"),
@@ -993,19 +1206,9 @@ class ListLaunchpadStudentsAPI(APIView):
 
         else:
 
-            rank = (
-                Wallet.objects.filter(
-                    user__interested_in_work=True,
-                    karma__gte=job.minimum_karma
-                )
-                .order_by("-karma", "-updated_at", "created_at")
-                .values(
-                    "user_id",
-                    "karma",
-                )
-            )
-
-            ranks = {user["user_id"]: i + 1 for i, user in enumerate(rank)}
+            # Ranked after pagination, for the page's users only (this
+            # loaded every eligible wallet to build a rank dict).
+            ranks = None
 
             eligible_students = User.objects.filter(
                 interested_in_work=True,
@@ -1014,7 +1217,7 @@ class ListLaunchpadStudentsAPI(APIView):
                 'wallet_user', 'user_lvl_link_user__level'
             ).prefetch_related(
                 'user_ig_link_user__ig',
-                'user_organization_link_user__org',
+                student_org_links_prefetch(prefix=""),
                 'user_role_link_user__role'
             ).distinct().annotate(
                 user_id=F("id"),
@@ -1043,13 +1246,25 @@ class ListLaunchpadStudentsAPI(APIView):
             },
         )
 
+        page = list(paginated_queryset.get("queryset"))
+        if ranks is None:
+            ranks = ranks_for_users(
+                Wallet.objects.filter(
+                    user__interested_in_work=True, karma__gte=job.minimum_karma
+                ),
+                ["-karma", "-updated_at", "created_at"],
+                [user.id for user in page],
+            )
         serializer = EligibleStudentSerializer(
-            paginated_queryset.get("queryset"),
+            page,
             many=True,
             context={
                 "ranks": ranks,
                 "job": job,
-                "application_status_map": application_status_map
+                "application_status_map": application_status_map,
+                "karma_distributions": karma_distributions(
+                    [user.id for user in page], ordered=False
+                ),
             }
         )
 
@@ -1073,6 +1288,12 @@ class ListLaunchpadStudentsAPI(APIView):
 class HireRequestsAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
     
+    @extend_schema(tags=['Launchpad'], description="Retrieve Hire Requests.",
+        responses={200: inline_serializer("LaunchpadHireRequestsResponse", fields={
+            "data": s.ListField(child=s.DictField()),
+            "pagination": s.DictField(),
+        })},
+    )
     def get(self, request):
         user_type = request.auth["user_type"]
         if user_type not in ["recruiter", "company"]:
@@ -1086,13 +1307,17 @@ class HireRequestsAPI(APIView):
         
         # Base query for applications
         applications = LaunchpadJobApplications.objects.select_related(
-            'job', 'job__company', 'job__recruiter', 'student', 'student__wallet_user'
+            'job', 'job__company', 'job__recruiter', 'student', 'student__wallet_user',
+            'student__user_lvl_link_user__level',
         ).prefetch_related(
-            'student__user_organization_link_user__org',
+            # job.task is declared NOT NULL but General jobs store NULL, so a
+            # select_related INNER JOIN would drop them; prefetch instead.
+            'job__task',
+            student_org_links_prefetch(),
             'student__user_ig_link_user__ig',
             'student__user_role_link_user__role'
         )
-        
+
         # Filter by user type
         if user_type == "recruiter":
             applications = applications.filter(job__recruiter_id=user_id)
@@ -1141,15 +1366,19 @@ class HireRequestsAPI(APIView):
         )
         
         data = []
-        for application in paginated_queryset.get("queryset"):
+        page = list(paginated_queryset.get("queryset"))
+        # Karma distribution and rank for the whole page at once.
+        distributions = karma_distributions({a.student_id for a in page})
+        ranks = work_ranks_for_karma(
+            a.student.wallet_user.karma if a.student.wallet_user else 0 for a in page
+        )
+        for application in page:
             student = application.student
             job = application.job
-            
+
             # Get student's college info
-            college_link = student.user_organization_link_user.filter(
-                org__org_type='College'
-            ).first()
-            
+            college_link_ = college_link(student)
+
             # Get student's interest groups
             interest_groups = [
                 {
@@ -1158,34 +1387,19 @@ class HireRequestsAPI(APIView):
                 }
                 for ig_link in student.user_ig_link_user.all()
             ]
-            
-            # Get student's roles
+
+            # Get student's roles (verified only, from the prefetch)
             roles = [
                 {
                     'id': role_link.role.id,
                     'title': role_link.role.title
                 }
-                for role_link in student.user_role_link_user.filter(verified=True)
+                for role_link in student.user_role_link_user.all() if role_link.verified
             ]
-            
-            # Get student's karma distribution
-            karma_distribution = list(
-                KarmaActivityLog.objects.filter(
-                    user=student, 
-                    appraiser_approved=True
-                ).values(
-                    task_type=F('task__type__title')
-                ).annotate(
-                    karma=Sum('karma')
-                ).order_by('-karma')
-            )
-            
-            # Calculate student's rank
-            rank = Wallet.objects.filter(
-                user__interested_in_work=True,
-                karma__gt=student.wallet_user.karma if student.wallet_user else 0
-            ).count() + 1
-            
+
+            karma_distribution = distributions.get(student.id, [])
+            rank = ranks[student.wallet_user.karma if student.wallet_user else 0]
+
             application_data = {
                 'application_id': application.id,
                 'status': application.status,
@@ -1204,9 +1418,9 @@ class HireRequestsAPI(APIView):
                     'rank': rank,
                     'level': student.user_lvl_link_user.level.name if hasattr(student, 'user_lvl_link_user') and student.user_lvl_link_user else None,
                     'interested_in_work': student.interested_in_work,
-                    'college_name': college_link.org.title if college_link else None,
-                    'college_district': college_link.org.district.name if college_link and college_link.org.district else None,
-                    'college_state': college_link.org.district.zone.state.name if college_link and college_link.org.district and college_link.org.district.zone else None,
+                    'college_name': college_link_.org.title if college_link_ else None,
+                    'college_district': college_link_.org.district.name if college_link_ and college_link_.org.district else None,
+                    'college_state': college_link_.org.district.zone.state.name if college_link_ and college_link_.org.district and college_link_.org.district.zone else None,
                     'interest_groups': interest_groups,
                     'roles': roles,
                     'karma_distribution': karma_distribution,
@@ -1271,8 +1485,16 @@ class HireRequestsAPI(APIView):
             
             data.append(application_data)
         
-        # Prepare summary statistics
-        total_applications = applications.count()
+        # Prepare summary statistics: every count in one query.
+        week_ago = timezone.now() - timedelta(days=7)
+        counts = status_counts(
+            applications,
+            applications_this_week=Count("id", filter=Q(applied_at__gte=week_ago)),
+            interviews_this_week=Count(
+                "id", filter=Q(status="interview_scheduled", updated_at__gte=week_ago)
+            ),
+        )
+        total_applications = counts["total"]
         
         if job_id:
             # Stats for specific job
@@ -1282,12 +1504,12 @@ class HireRequestsAPI(APIView):
                 'company_name': job.company.name,
                 'recruiter_name': job.recruiter.name,
                 'total_applications': total_applications,
-                'invited': applications.filter(status='invited').count(),
-                'applied': applications.filter(status='applied').count(),
-                'interview_scheduled': applications.filter(status='interview_scheduled').count(),
-                'accepted': applications.filter(status='accepted').count(),
-                'rejected': applications.filter(status='rejected').count(),
-                'withdrawn': applications.filter(status='withdrawn').count(),
+                'invited': counts['invited'],
+                'applied': counts['applied'],
+                'interview_scheduled': counts['interview_scheduled'],
+                'accepted': counts['accepted'],
+                'rejected': counts['rejected'],
+                'withdrawn': counts['withdrawn'],
                 'filtered_count': len(data),
                 'filter_applied': {
                     'job_id': job_id,
@@ -1297,7 +1519,7 @@ class HireRequestsAPI(APIView):
         else:
             # Overall stats for user
             if user_type == "recruiter":
-                recruiter = LaunchpadRecruiters.objects.get(id=user_id)
+                recruiter = LaunchpadRecruiters.objects.select_related("company").get(id=user_id)
                 user_jobs = LaunchpadJobs.objects.filter(recruiter_id=user_id)
                 user_name = recruiter.name
                 company_name = recruiter.company.name if recruiter.company else None
@@ -1313,24 +1535,19 @@ class HireRequestsAPI(APIView):
                 'company_name': company_name,
                 'total_jobs': user_jobs.count(),
                 'total_applications': total_applications,
-                'invited': applications.filter(status='invited').count(),
-                'applied': applications.filter(status='applied').count(),
-                'interview_scheduled': applications.filter(status='interview_scheduled').count(),
-                'accepted': applications.filter(status='accepted').count(),
-                'rejected': applications.filter(status='rejected').count(),
-                'withdrawn': applications.filter(status='withdrawn').count(),
+                'invited': counts['invited'],
+                'applied': counts['applied'],
+                'interview_scheduled': counts['interview_scheduled'],
+                'accepted': counts['accepted'],
+                'rejected': counts['rejected'],
+                'withdrawn': counts['withdrawn'],
                 'filtered_count': len(data),
                 'filter_applied': {
                     'status': status_filter
                 },
                 'recent_activity': {
-                    'applications_this_week': applications.filter(
-                        applied_at__gte=timezone.now() - timedelta(days=7)
-                    ).count(),
-                    'interviews_this_week': applications.filter(
-                        status='interview_scheduled',
-                        updated_at__gte=timezone.now() - timedelta(days=7)
-                    ).count()
+                    'applications_this_week': counts['applications_this_week'],
+                    'interviews_this_week': counts['interviews_this_week'],
                 }
             }
         
@@ -1349,6 +1566,14 @@ class HireRequestsAPI(APIView):
 class SendJobInvitationsAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
     
+    @extend_schema(tags=['Launchpad'], description="Create Send Job Invitations.",
+        responses={200: inline_serializer("LaunchpadSendInvitationsResponse", fields={
+            "job_info": s.DictField(),
+            "invitation_summary": s.DictField(),
+            "invited_students": s.ListField(child=s.DictField()),
+            "already_invited_students": s.ListField(child=s.DictField()),
+        })},
+    )
     def post(self, request):
         if request.auth["user_type"] != "recruiter":
             return CustomResponse(general_message="Only recruiters can send invitations.").get_failure_response()
@@ -1393,10 +1618,16 @@ class SendJobInvitationsAPI(APIView):
         invitations = []
         already_invited = []
         
+        # Existing invitations for all these students in one query ((job,
+        # student) is unique, so at most one each).
+        existing_by_student = {
+            app.student_id: app
+            for app in LaunchpadJobApplications.objects.filter(
+                job=job, student_id__in=[student.id for student in eligible_students]
+            )
+        }
         for student in eligible_students:
-            existing_invitation = LaunchpadJobApplications.objects.filter(
-                job=job, student=student
-            ).first()
+            existing_invitation = existing_by_student.get(student.id)
             
             if existing_invitation:
                 already_invited.append({
@@ -1418,13 +1649,18 @@ class SendJobInvitationsAPI(APIView):
         if invitations:
             LaunchpadJobApplications.objects.bulk_create(invitations)
         
-        # Prepare response data
+        # Prepare response data (wallets in one query; every eligible
+        # student has one, since the filter above reads wallet karma)
+        karma_by_student = dict(
+            Wallet.objects.filter(user_id__in=[inv.student.id for inv in invitations])
+            .values_list("user_id", "karma")
+        ) if invitations else {}
         invited_students = [
             {
                 'student_id': inv.student.id,
                 'student_name': inv.student.full_name,
                 'student_email': inv.student.email,
-                'student_karma': inv.student.wallet_user.karma if inv.student.wallet_user else 0
+                'student_karma': karma_by_student.get(inv.student.id, 0)
             }
             for inv in invitations
         ]
@@ -1450,13 +1686,19 @@ class SendJobInvitationsAPI(APIView):
 class StudentJobInvitationsAPI(APIView):
     authentication_classes = [CustomizePermission]
     
+    @extend_schema(tags=['Launchpad'], description="Retrieve Student Job Invitations.",
+        responses={200: inline_serializer("LaunchpadStudentInvitationsResponse", fields={
+            "data": s.ListField(child=s.DictField()),
+            "pagination": s.DictField(),
+        })},
+    )
     def get(self, request):
         user_id = request.auth["id"]
         status_filter = request.query_params.get('status', None)  
         
         invitations = LaunchpadJobApplications.objects.select_related(
             'job', 'job__company', 'job__recruiter'
-        ).filter(student_id=user_id)
+        ).prefetch_related('job__task').filter(student_id=user_id)  # see HireRequestsAPI
         
         if status_filter:
             invitations = invitations.filter(status=status_filter)
@@ -1536,6 +1778,15 @@ class StudentJobInvitationsAPI(APIView):
 class StudentApplyToJobAPI(APIView):
     authentication_classes = [CustomizePermission]
     
+    @extend_schema(tags=['Launchpad'], description="Create Student Apply To Job.",
+        responses={200: inline_serializer("LaunchpadStudentApplyResponse", fields={
+            "application_id": s.CharField(),
+            "job_info": s.DictField(),
+            "application_details": s.DictField(),
+            "status": s.CharField(),
+            "applied_at": s.DateTimeField(),
+        })},
+    )
     def post(self, request):
         try:
             user_id = request.auth["id"]
@@ -1599,6 +1850,12 @@ class StudentApplyToJobAPI(APIView):
 class AcceptedStudentsAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
     
+    @extend_schema(tags=['Launchpad'], description="Retrieve Accepted Students.",
+        responses={200: inline_serializer("LaunchpadAcceptedStudentsResponse", fields={
+            "data": s.ListField(child=s.DictField()),
+            "pagination": s.DictField(),
+        })},
+    )
     def get(self, request, job_id=None):
         if request.auth["user_type"] != "recruiter":
             return CustomResponse(general_message="Only recruiters can view students.").get_failure_response()
@@ -1609,6 +1866,9 @@ class AcceptedStudentsAPI(APIView):
         # Base query for applications
         applications = LaunchpadJobApplications.objects.select_related(
             'job', 'job__company', 'student', 'student__wallet_user'
+        ).prefetch_related(
+            'job__task',  # not select_related: see HireRequestsAPI
+            student_org_links_prefetch(), 'student__user_ig_link_user__ig',
         ).filter(
             job__recruiter_id=recruiter_id
         )
@@ -1649,10 +1909,8 @@ class AcceptedStudentsAPI(APIView):
             student = application.student
             job = application.job
             
-            # Get student's college info
-            college_link = student.user_organization_link_user.filter(
-                org__org_type='College'
-            ).first()
+            # Get student's college info (from the prefetch)
+            college_link_ = college_link(student)
             
             # Get student's interest groups
             interest_groups = [
@@ -1672,7 +1930,7 @@ class AcceptedStudentsAPI(APIView):
                     'muid': student.muid,
                     'profile_pic': student.profile_pic,
                     'karma': student.wallet_user.karma if student.wallet_user else 0,
-                    'college_name': college_link.org.title if college_link else None,
+                    'college_name': college_link_.org.title if college_link_ else None,
                     'interest_groups': interest_groups
                 },
                 'job_info': {
@@ -1717,23 +1975,25 @@ class AcceptedStudentsAPI(APIView):
         # Prepare summary statistics
         if job_id:
             # Stats for specific job
+            counts = status_counts(LaunchpadJobApplications.objects.filter(job_id=job_id))
             job_stats = {
                 'job_id': job_id,
                 'job_title': job.title,
                 'company_name': job.company.name,
-                'total_invited': LaunchpadJobApplications.objects.filter(job_id=job_id, status='invited').count(),
-                'total_applied': LaunchpadJobApplications.objects.filter(job_id=job_id, status='applied').count(),
-                'total_accepted': LaunchpadJobApplications.objects.filter(job_id=job_id, status='accepted').count(),
-                'total_rejected': LaunchpadJobApplications.objects.filter(job_id=job_id, status='rejected').count(),
+                'total_invited': counts['invited'],
+                'total_applied': counts['applied'],
+                'total_accepted': counts['accepted'],
+                'total_rejected': counts['rejected'],
                 'filtered_count': len(data)
             }
         else:
             # Overall stats for recruiter
+            counts = status_counts(LaunchpadJobApplications.objects.filter(job__recruiter_id=recruiter_id))
             job_stats = {
-                'total_invited': LaunchpadJobApplications.objects.filter(job__recruiter_id=recruiter_id, status='invited').count(),
-                'total_applied': LaunchpadJobApplications.objects.filter(job__recruiter_id=recruiter_id, status='applied').count(),
-                'total_accepted': LaunchpadJobApplications.objects.filter(job__recruiter_id=recruiter_id, status='accepted').count(),
-                'total_rejected': LaunchpadJobApplications.objects.filter(job__recruiter_id=recruiter_id, status='rejected').count(),
+                'total_invited': counts['invited'],
+                'total_applied': counts['applied'],
+                'total_accepted': counts['accepted'],
+                'total_rejected': counts['rejected'],
                 'total_jobs': LaunchpadJobs.objects.filter(recruiter_id=recruiter_id).count(),
                 'filtered_count': len(data)
             }
@@ -1748,6 +2008,15 @@ class AcceptedStudentsAPI(APIView):
         )
 class ScheduleInterviewAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
+    @extend_schema(tags=['Launchpad'], description="Create Schedule Interview.",
+        responses={200: inline_serializer("LaunchpadScheduleInterviewResponse", fields={
+            "application_id": s.CharField(),
+            "interview_date": s.DateField(),
+            "interview_platform": s.CharField(allow_null=True),
+            "interview_time": s.TimeField(allow_null=True),
+            "status": s.CharField(),
+        })},
+    )
     def post(self, request):
         user_id = request.auth["id"]
         application_id = request.data.get('application_id')
@@ -1801,6 +2070,18 @@ class ScheduleInterviewAPI(APIView):
 class ApplicationFinalDecisionAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
     
+    @extend_schema(tags=['Launchpad'], description="Create Application Final Decision.",
+        responses={200: inline_serializer("LaunchpadApplicationDecisionResponse", fields={
+            "application_id": s.CharField(),
+            "decision": s.CharField(),
+            "previous_status": s.CharField(),
+            "decision_made_at": s.DateTimeField(),
+            "decision_made_by": s.DictField(),
+            "student_info": s.DictField(),
+            "job_info": s.DictField(),
+            "application_timeline": s.DictField(),
+        })},
+    )
     def post(self, request):
         user_type = request.auth["user_type"]
         if user_type not in ["recruiter", "company"]:
@@ -1909,6 +2190,9 @@ class ApplicationFinalDecisionAPI(APIView):
 
 class DeleteCompanyAPI(APIView):
     @role_required([RoleType.ADMIN.value])
+    @extend_schema(tags=['Launchpad'], description="Partially update Delete Company.",
+        responses={200: OpenApiResponse(description="Company unverified successfully.")},
+    )
     def patch(self, request):
         company_id = request.data.get("id")
 
@@ -1934,6 +2218,11 @@ class DeleteCompanyAPI(APIView):
 
 #<--------------------------------------------------- old launchpad ------------------------------------------------->
 class Leaderboard(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve Leaderboard.",
+        responses={200: LaunchpadLeaderBoardSerializer},
+    )
     def get(self, request):
         total_karma_subquery = (
             KarmaActivityLog.objects.filter(
@@ -1991,34 +2280,48 @@ class Leaderboard(APIView):
                 time_=Max("karma_activity_log_user__created_at"),
             )
             .order_by("-karma", "time_")
+            # Read by LaunchpadLeaderBoardSerializer (actual_karma, launchpad_id);
+            # without these each row cost two more queries.
+            .select_related("wallet_user")
+            .prefetch_related("launchpad_user")
         )
 
-        rank_list = list(users)
-        for index, user in enumerate(rank_list):
-            user.rank = index + 1
+        # Ranks are positions in the full board, so the whole board has to be
+        # built before any page can be served. That build (three correlated
+        # subqueries per participant) used to run on every request, plus a
+        # second copy for search. It is now built once into one fixed cache key
+        # and every page and search is served from that list. The board can lag
+        # new karma by up to LAUNCHPAD_BOARD_TTL.
+        from api.leaderboard.leaderboard_view import get_or_rebuild_leaderboard
 
+        def build():
+            rows = LaunchpadLeaderBoardSerializer(
+                [setattr(user, "rank", index + 1) or user for index, user in enumerate(users)],
+                many=True,
+            ).data
+            return json.loads(json.dumps(rows))
+
+        board = get_or_rebuild_leaderboard(
+            "launchpad:leaderboard", build, timeout=LAUNCHPAD_BOARD_TTL
+        )
+
+        # Same search fields and pagination as before, applied to the cached rows.
         paginated_queryset = CommonUtils.get_paginated_queryset(
-            users, request, ["full_name", "karma", "org", "district_name", "state"]
+            board, request, ["full_name", "karma", "org", "district_name", "state"]
         )
-
-        final_users = paginated_queryset.get("queryset")
-        if request.query_params.get("search"):
-            final_users = list(final_users)
-            for user in final_users:
-                user.rank = next(
-                    rank_user.rank
-                    for rank_user in rank_list
-                    if rank_user.muid == user.muid
-                )
-
-        serializer = LaunchpadLeaderBoardSerializer(final_users, many=True)
 
         return CustomResponse().paginated_response(
-            data=serializer.data, pagination=paginated_queryset.get("pagination")
+            data=list(paginated_queryset.get("queryset")),
+            pagination=paginated_queryset.get("pagination"),
         )
 
 
 class TaskCompletedLeaderboard(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve Task Completed Leaderboard.",
+        responses={200: TaskCompletedLeaderBoardSerializer},
+    )
     def get(self, request):
 
         launchpad_tasks = TaskList.objects.filter(event="launchpad").values("id")
@@ -2077,33 +2380,40 @@ class TaskCompletedLeaderboard(APIView):
                 time_=Max("karma_activity_log_user__created_at"),
             )
             .order_by("-karma", "time_")
+            # is_public is read for every row.
+            .select_related("user_settings_user")
         )
 
-        rank_list = list(users)
-        for index, user in enumerate(rank_list):
-            user.rank = index + 1
+        # Built once per LAUNCHPAD_BOARD_TTL into one fixed key, and every page
+        # and search served from it: same approach and reasoning as Leaderboard.
+        from api.leaderboard.leaderboard_view import get_or_rebuild_leaderboard
+
+        def build():
+            rows = TaskCompletedLeaderBoardSerializer(
+                [setattr(user, "rank", index + 1) or user for index, user in enumerate(users)],
+                many=True,
+            ).data
+            return json.loads(json.dumps(rows))
+
+        board = get_or_rebuild_leaderboard(
+            "launchpad:task_completed_leaderboard", build, timeout=LAUNCHPAD_BOARD_TTL
+        )
 
         paginated_queryset = CommonUtils.get_paginated_queryset(
-            users, request, ["muid", "full_name", "org"]
+            board, request, ["muid", "full_name", "org"]
         )
-
-        final_users = paginated_queryset.get("queryset")
-        if request.query_params.get("search"):
-            final_users = list(final_users)
-            for user in final_users:
-                user.rank = next(
-                    rank_user.rank
-                    for rank_user in rank_list
-                    if rank_user.muid == user.muid
-                )
-
-        serializer = TaskCompletedLeaderBoardSerializer(final_users, many=True)
         return CustomResponse().paginated_response(
-            data=serializer.data, pagination=paginated_queryset.get("pagination")
+            data=list(paginated_queryset.get("queryset")),
+            pagination=paginated_queryset.get("pagination"),
         )
 
 
 class ListParticipantsAPI(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve List Participants.",
+        responses={200: LaunchpadParticipantsSerializer},
+    )
     def get(self, request):
         allowed_org_types = ["College", "School", "Company"]
         allowed_levels = LaunchPadLevels.get_all_values()
@@ -2144,14 +2454,8 @@ class ListParticipantsAPI(APIView):
                 karma_activity_log_user__appraiser_approved=True,
                 id__in=intro_task_completed_users,
             )
-            .prefetch_related(
-                Prefetch(
-                    "user_role_link_user",
-                    queryset=UserRoleLink.objects.filter(
-                        verified=True, role__title__in=allowed_levels
-                    ).select_related("role"),
-                )
-            )
+            # (A prefetch of user_role_link_user used to sit here; the serializer
+            # only reads the annotations below, so it was a wasted query.)
             .annotate(
                 org=Subquery(latest_org_link),
                 district_name=Subquery(latest_district),
@@ -2194,6 +2498,15 @@ class ListParticipantsAPI(APIView):
 
 
 class LaunchpadDetailsCount(APIView):
+    @extend_schema(tags=['Launchpad'], description="Retrieve Launchpad Details Count.",
+        responses={200: inline_serializer("LaunchpadDetailsCountResponse", fields={
+            "total_participants": s.IntegerField(),
+            "Level_1": s.IntegerField(),
+            "Level_2": s.IntegerField(),
+            "Level_3": s.IntegerField(),
+            "Level_4": s.IntegerField(),
+        })},
+    )
     def get(self, request):
         allowed_org_types = ["College", "School", "Company"]
         allowed_levels = LaunchPadLevels.get_all_values()
@@ -2252,19 +2565,33 @@ class LaunchpadDetailsCount(APIView):
             .distinct()
         )
 
-        # Count participants at each level
-        level_counts = {
-            "total_participants": users.values("id").count(),
-            "Level_1": users.filter(level=LaunchPadLevels.LEVEL_1.value).count(),
-            "Level_2": users.filter(level=LaunchPadLevels.LEVEL_2.value).count(),
-            "Level_3": users.filter(level=LaunchPadLevels.LEVEL_3.value).count(),
-            "Level_4": users.filter(level=LaunchPadLevels.LEVEL_4.value).count(),
-        }
+        # Count participants at each level. Five COUNTs over the same heavy,
+        # subquery-annotated queryset; the endpoint takes no parameters, so the
+        # result is cached under one fixed key (may lag by LAUNCHPAD_BOARD_TTL).
+        from api.leaderboard.leaderboard_view import get_or_rebuild_leaderboard
+
+        def build():
+            return {
+                "total_participants": users.values("id").count(),
+                "Level_1": users.filter(level=LaunchPadLevels.LEVEL_1.value).count(),
+                "Level_2": users.filter(level=LaunchPadLevels.LEVEL_2.value).count(),
+                "Level_3": users.filter(level=LaunchPadLevels.LEVEL_3.value).count(),
+                "Level_4": users.filter(level=LaunchPadLevels.LEVEL_4.value).count(),
+            }
+
+        level_counts = get_or_rebuild_leaderboard(
+            "launchpad:details_count", build, timeout=LAUNCHPAD_BOARD_TTL
+        )
 
         return CustomResponse(response=level_counts).get_success_response()
 
 
 class CollegeData(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve College Data.",
+        responses={200: CollegeDataSerializer},
+    )
     def get(self, request):
         allowed_levels = LaunchPadLevels.get_all_values()
 
@@ -2272,14 +2599,9 @@ class CollegeData(APIView):
             Organization.objects.filter(
                 org_type="College",
             )
-            .prefetch_related(
-                Prefetch(
-                    "user_organization_link_org",
-                    queryset=UserOrganizationLink.objects.filter(
-                        user__user_role_link_user__role__title__in=allowed_levels
-                    ),
-                )
-            )
+            # (A prefetch of every matching membership row used to sit here;
+            # CollegeDataSerializer only reads the annotations, so it loaded
+            # those rows for nothing.)
             .filter(
                 user_organization_link_org__user__user_role_link_user__role__title__in=allowed_levels
             )
@@ -2343,6 +2665,12 @@ class CollegeData(APIView):
 
 class LaunchPadUser(APIView):
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Launch Pad User.",
+        request=LaunchpadUserSerializer,
+        responses={200: LaunchpadUserSerializer},
+    )
     def post(self, request):
         data = request.data
         auth_mail = data.pop("current_user", None)
@@ -2386,13 +2714,25 @@ class LaunchPadUser(APIView):
             general_message="Successfully added user"
         ).get_success_response()
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve Launch Pad User.",
+        responses={200: LaunchpadUserListSerializer},
+    )
     def get(self, request):
         auth_mail = request.query_params.get("current_user", None)
         if not LaunchPadUsers.objects.filter(
             email=auth_mail, role=LaunchPadRoles.ADMIN.value
         ).exists():
             return CustomResponse(general_message="Unauthorized").get_failure_response()
-        users = LaunchPadUsers.objects.all()
+        users = LaunchPadUsers.objects.prefetch_related(
+            Prefetch(
+                "launchpaduserlink_user",
+                queryset=LaunchPadUserCollegeLink.objects.select_related("college").only(
+                    "user_id", "college_id", "college__title"
+                ),
+            )
+        )
         paginated_queryset = CommonUtils.get_paginated_queryset(
             users,
             request,
@@ -2406,6 +2746,11 @@ class LaunchPadUser(APIView):
             data=serializer.data, pagination=paginated_queryset.get("pagination")
         )
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Update Launch Pad User.",
+        responses={200: LaunchpadUpdateUserSerializer},
+    )
     def put(self, request, email):
         data = request.data
         auth_mail = data.pop("current_user", None)
@@ -2435,6 +2780,11 @@ class LaunchPadUser(APIView):
 
 class LaunchPadUserPublic(APIView):
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve Launch Pad User Public.",
+        responses={200: LaunchpadUserListSerializer},
+    )
     def get(self, request, email):
         try:
             user = LaunchPadUsers.objects.get(email=email)
@@ -2448,6 +2798,11 @@ class LaunchPadUserPublic(APIView):
 
 class UserProfile(APIView):
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve User Profile.",
+        responses={200: LaunchpadUserListSerializer},
+    )
     def get(self, request):
         auth_mail = request.query_params.get("current_user", None)
         if not LaunchPadUsers.objects.filter(email=auth_mail).exists():
@@ -2456,6 +2811,9 @@ class UserProfile(APIView):
         serializer = LaunchpadUserListSerializer(user)
         return CustomResponse(response=serializer.data).get_success_response()
 
+    @extend_schema(tags=['Launchpad'], description="Update User Profile.",
+        responses={200: LaunchpadUserListSerializer},
+    )
     def put(self, request):
         data = request.data
         auth_mail = data.pop("current_user", None)
@@ -2474,6 +2832,11 @@ class UserProfile(APIView):
 
 class UserBasedCollegeData(APIView):
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve User Based College Data.",
+        responses={200: CollegeDataSerializer},
+    )
     def get(self, request):
         auth_mail = request.query_params.get("current_user", None)
         if not LaunchPadUsers.objects.filter(email=auth_mail).exists():
@@ -2543,6 +2906,12 @@ class UserBasedCollegeData(APIView):
 
 class BulkLaunchpadUser(APIView):
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Bulk Launchpad User.",
+        request=LaunchpadUserSerializer,
+        responses={200: LaunchpadUserSerializer},
+    )
     def post(self, request):
         data = request.data
         auth_mail = data.pop("current_user", None)
@@ -2610,6 +2979,11 @@ class BulkLaunchpadUser(APIView):
 
 class LaunchPadListAdmin(APIView):
 
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Retrieve Launch Pad List Admin.",
+        responses={200: LaunchpadLeaderBoardSerializer},
+    )
     def get(self, request):
         auth_mail = request.query_params.get("current_user", None)
         auth_mail = auth_mail[0] if isinstance(auth_mail, list) else auth_mail
@@ -2777,10 +3151,13 @@ class UserLogAPI(BaseAPI):
         query = Q(user=user.id, appraiser_approved=True)
         if launchpad_log:
             query &= Q(task__event="launchpad")
-        karma_activity_log = KarmaActivityLog.objects.filter(query).order_by(
-            "-created_at"
+        karma_activity_log = list(
+            KarmaActivityLog.objects.filter(query)
+            .select_related("task")
+            .only("karma", "created_at", "task__title")
+            .order_by("-created_at")
         )
-        if not karma_activity_log.exists():
+        if not karma_activity_log:
             return CustomResponse(
                 general_message="No karma details available for user"
             ).get_success_response()
@@ -2790,6 +3167,12 @@ class UserLogAPI(BaseAPI):
 
 
 class IGLeaderboardView(APIView):
+    @extend_schema(tags=['Launchpad'], description="Retrieve I G Leaderboard.",
+        responses={200: inline_serializer("LaunchpadIGLeaderboardResponse", fields={
+            "data": s.ListField(child=s.DictField()),
+            "pagination": s.DictField(),
+        })},
+    )
     def get(self, request):
         category = request.query_params.get("category")
         # ig_id = request.query_params.get("ig_id")
@@ -2824,15 +3207,17 @@ class IGLeaderboardView(APIView):
             )
         )
         fs = FileSystemStorage()
+        # Emails (and searching by email) only for Launchpad companies and
+        # recruiters, or a verified Admin; anonymous callers get None.
+        show_emails = _can_see_leaderboard_emails(request)
+        search_fields = ["user__full_name", "user__muid"]
+        if show_emails:
+            search_fields.insert(1, "user__email")
 
         paginated_queryset = CommonUtils.get_paginated_queryset(
             logs,
             request,
-            search_fields=[
-                "user__full_name",
-                "user__email",
-                "user__muid",
-            ],
+            search_fields=search_fields,
             sort_fields={
                 "category_karma": "category_karma",
                 "total_karma": "user__wallet_user__karma",
@@ -2866,11 +3251,14 @@ class IGLeaderboardView(APIView):
         data = [
             {
                 "full_name": row.get("user__full_name"),
-                "email": row.get("user__email"),
+                "email": row.get("user__email") if show_emails else None,
                 "muid": row.get("user__muid"),
+                # Was formatted with the literal string "user_id", so every row
+                # checked the same non-existent file and got None. Fixed to the
+                # row's user id, which is what the field was meant to show.
                 "profile_pic": (
-                    f"{decouple_config('BE_DOMAIN_NAME')}{fs.url('user/profile/{}.png'.format('user_id'))}"
-                    if fs.exists("user/profile/{}.png".format("user_id"))
+                    f"{decouple_config('BE_DOMAIN_NAME')}{fs.url('user/profile/{}.png'.format(row.get('user_id')))}"
+                    if fs.exists("user/profile/{}.png".format(row.get("user_id")))
                     else None
                 ),
                 "category_karma": row.get("category_karma"),
@@ -2884,6 +3272,12 @@ class IGLeaderboardView(APIView):
         )
 
 class ForgotPasswordAPI(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Forgot Password.",
+        request=ForgotPasswordSerializer,
+        responses={200: ForgotPasswordSerializer},
+    )
     def post(self, request):
         serializer = ForgotPasswordSerializer(data=request.data)
         
@@ -2948,6 +3342,12 @@ class ForgotPasswordAPI(APIView):
             ).get_success_response()
 
 class ResetPasswordAPI(APIView):
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Reset Password.",
+        request=ResetPasswordSerializer,
+        responses={200: ResetPasswordSerializer},
+    )
     def post(self, request):
         serializer = ResetPasswordSerializer(data=request.data)
         
@@ -2971,6 +3371,13 @@ class ResetPasswordAPI(APIView):
         ).get_success_response()
 
 class VerifyResetTokenAPI(APIView):
+    @extend_schema(tags=['Launchpad'], description="Create Verify Reset Token.",
+        responses={200: inline_serializer("LaunchpadVerifyResetTokenResponse", fields={
+            "valid": s.BooleanField(),
+            "user_name": s.CharField(allow_null=True),
+            "expires_at": s.DateTimeField(allow_null=True),
+        })},
+    )
     def post(self, request):
         token = request.data.get('token')
         user_type = request.data.get('user_type')
@@ -3014,6 +3421,12 @@ class VerifyResetTokenAPI(APIView):
 class ChangePasswordAPI(APIView):
     authentication_classes = [LaunchpadJWTPermission]
     
+    @extend_schema(
+        tags=['Launchpad'],
+        description="Create Change Password.",
+        request=ChangePasswordSerializer,
+        responses={200: ChangePasswordSerializer},
+    )
     def post(self, request):
         user_type = request.auth["user_type"]
         user_id = request.auth["id"]

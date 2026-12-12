@@ -6,23 +6,29 @@ from django.utils.decorators import method_decorator
 from db.task import InterestGroup
 from db.user import Role, User, UserDomains, UserEndgoals
 from utils.response import CustomResponse
-from utils.types import OrganizationType
+from utils.types import ManagementType, OrganizationType
 from . import serializers
-from .register_helper import get_auth_token
-from django.views.decorators.cache import cache_page
+from .register_helper import get_auth_token, verify_google_temp_token, get_auth_token_by_id
+from utils.utils import cache_view_response
 from django.core.cache import cache
 from mu_celery.task import send_email
-from utils.permission import CustomizePermission, JWTUtils
+from utils.permission import CustomizePermission, JWTUtils, request_has_capability
 from decouple import config
 import requests
 from mu_celery.task import onboard_user
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiResponse
+from rest_framework import serializers as s
 
 DISCORD_CLIENT_ID = config("DISCORD_CLIENT_ID")
 DISCORD_CLIENT_SECRET = config("DISCORD_CLIENT_SECRET")
 FR_DOMAIN_NAME = config("FR_DOMAIN_NAME")
+DISCORD_TIMEOUT = (3, 10)  # (connect seconds, read seconds)
 
 
 class ConnectDiscordAPI(APIView):
+    @extend_schema(tags=['Register'], description="Retrieve Connect Discord.",
+        responses={200: OpenApiResponse(description="Discord onboard success message")},
+    )
     def get(self, request):
         if not JWTUtils.is_jwt_authenticated(request):
             return CustomResponse(
@@ -44,16 +50,25 @@ class ConnectDiscordAPI(APIView):
             "redirect_uri": redirect_uri,
         }
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        token_response = requests.post(
-            token_url,
-            data=data,
-            headers=headers,
-        )
-        access_token = token_response.json().get("access_token")
+        try:
+            token_response = requests.post(
+                token_url,
+                data=data,
+                headers=headers,
+                timeout=DISCORD_TIMEOUT,
+            )
+        except requests.RequestException:
+            return CustomResponse(
+                general_message="Discord is temporarily unavailable. Please try again."
+            ).get_failure_response()
         if token_response.status_code != 200:
+            # Discord can return a non-JSON error body (e.g. a gateway error page) —
+            # check the status before parsing, otherwise .json() can raise and turn
+            # a normal failure into an unhandled 500.
             return CustomResponse(
                 general_message="Failed to get access token"
             ).get_failure_response()
+        access_token = token_response.json().get("access_token")
         onboard_user.delay(access_token, user_id)
         return CustomResponse(
             general_message="You will be added to the discord server soon"
@@ -63,6 +78,9 @@ class ConnectDiscordAPI(APIView):
 class UserDomainSelectionAPI(APIView):
     permission_classes = [CustomizePermission]
 
+    @extend_schema(tags=['Register'], description="Create User Domain Selection.",
+        responses={200: serializers.UserSerializer},
+    )
     def post(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         domains = request.data.get("domains")
@@ -88,6 +106,9 @@ class UserDomainSelectionAPI(APIView):
 class UserEndgoalSelectionAPI(APIView):
     permission_classes = [CustomizePermission]
 
+    @extend_schema(tags=['Register'], description="Create User Endgoal Selection.",
+        responses={200: serializers.UserSerializer},
+    )
     def post(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         endgoals = request.data.get("endgoals")
@@ -168,6 +189,12 @@ class UserEndgoalSelectionAPI(APIView):
 class UnverifiedOrganizationCreateView(APIView):
     permission_classes = [CustomizePermission]
 
+    @extend_schema(
+        tags=['Register'],
+        description="Create Unverified Organization Create.",
+        request=serializers.UnverifiedOrganizationCreateSerializer,
+        responses={200: serializers.UnverifiedOrganizationCreateSerializer},
+    )
     def post(self, request):
         user_id = JWTUtils.fetch_user_id(request)
         serialized_org = serializers.UnverifiedOrganizationCreateSerializer(
@@ -186,6 +213,12 @@ class UnverifiedOrganizationCreateView(APIView):
 
 
 class UserRegisterValidateAPI(APIView):
+    @extend_schema(
+        tags=['Register'],
+        description="Update User Register Validate.",
+        request=serializers.RegisterSerializer,
+        responses={200: serializers.RegisterSerializer},
+    )
     def put(self, request):
         serialized_user = serializers.RegisterSerializer(data=request.data)
 
@@ -198,14 +231,30 @@ class UserRegisterValidateAPI(APIView):
 
 
 class RoleAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:roles", 60 * 10)
+    @extend_schema(tags=['Register'], description="Retrieve Role.",
+        responses={200: serializers.RoleSerializer},
+    )
     def get(self, request):
         roles = Role.objects.all().values("id", "title")
         return CustomResponse(response={"roles": roles}).get_success_response()
 
 
 class CollegesAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:colleges", 60 * 10)
+    @extend_schema(tags=['Register'], description="Retrieve Colleges.",
+        responses={200: inline_serializer(
+            name='RegisterCollegesResponse',
+            fields={'colleges': s.ListField(child=inline_serializer(
+                name='RegisterCollegeItem',
+                fields={'id': s.CharField(), 'title': s.CharField()},
+            ))},
+        )},
+    )
     def get(self, request):
         colleges = Organization.objects.filter(
             org_type=OrganizationType.COLLEGE.value
@@ -215,7 +264,12 @@ class CollegesAPI(APIView):
 
 
 class DepartmentAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:departments", 60 * 10)
+    @extend_schema(tags=['Register'], description="Retrieve Department.",
+        responses={200: serializers.DepartmentSerializer},
+    )
     def get(self, request):
         department_serializer = Department.objects.all().values("id", "title")
 
@@ -229,7 +283,18 @@ class DepartmentAPI(APIView):
 
 
 class CompanyAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:companies", 60 * 10)
+    @extend_schema(tags=['Register'], description="Retrieve Company.",
+        responses={200: inline_serializer(
+            name='RegisterCompaniesResponse',
+            fields={'companies': s.ListField(child=inline_serializer(
+                name='RegisterCompanyItem',
+                fields={'id': s.CharField(), 'title': s.CharField()},
+            ))},
+        )},
+    )
     def get(self, request):
         company_queryset = Organization.objects.filter(
             org_type=OrganizationType.COMPANY.value
@@ -245,35 +310,108 @@ class CompanyAPI(APIView):
 
 
 class LearningCircleUserViewAPI(APIView):
-    def post(self, request):
-        muid = request.headers.get("muid")
+    """Looks up a user's contact details by muid.
 
-        user = User.objects.filter(muid=muid).first()
+    Returns email and phone, so a caller may look up only themselves unless
+    they hold the LC Reports capability (verified Admins included). For
+    anyone else an unknown muid and someone else's muid get the same answer,
+    so the endpoint can't be used to find out which muids exist.
+    """
+    authentication_classes = [CustomizePermission]
+
+    @extend_schema(
+        tags=['Register'],
+        description="Create Learning Circle User View.",
+        responses={200: serializers.LearningCircleUserSerializer},
+    )
+    def post(self, request):
+        muid = (request.headers.get("muid") or "").strip()
+        if not muid:
+            return CustomResponse(general_message="Invalid muid").get_failure_response()
+
+        users = User.objects.filter(muid=muid)
+        if not request_has_capability(request, ManagementType.LC_REPORTS.value):
+            users = users.filter(id=JWTUtils.fetch_user_id(request))
+
+        user = users.values("id", "muid", "full_name", "email", "mobile").first()
 
         if user is None:
             return CustomResponse(general_message="Invalid muid").get_failure_response()
 
-        serializer = serializers.LearningCircleUserSerializer(user)
-        id, muid, full_name, email, phone = serializer.data.values()
-
-        name = full_name
-
         return CustomResponse(
             response={
-                "id": id,
-                "muid": muid,
-                "name": name,
-                "email": email,
-                "phone": phone,
+                "id": user["id"],
+                "muid": user["muid"],
+                "name": user["full_name"],
+                "email": user["email"],
+                "phone": user["mobile"],
             }
         ).get_success_response()
 
 
 class RegisterDataAPI(APIView):
 
+    @extend_schema(
+        tags=['Register'],
+        description="Create Register Data.",
+        request=serializers.RegisterSerializer,
+        responses={200: serializers.UserDetailSerializer},
+    )
     def post(self, request):
-        data = request.data
+        from utils.exception import CustomException
+
+        data = request.data.copy()
         data = {key: value for key, value in data.items() if value}
+
+        is_google_signup = False
+        temp_token = data.pop("tempToken", None)
+
+        if temp_token:
+            # ── Google sign-up path ──────────────────────────────────────────
+            try:
+                google_data = verify_google_temp_token(temp_token)
+            except CustomException as e:
+                return CustomResponse(general_message=str(e)).get_failure_response()
+
+            user_data = dict(data.get("user", {}))
+
+            # Only email is forced from Google — client cannot spoof it (B5 / D1)
+            user_data["email"] = google_data["email"].strip().lower()
+
+            # full_name comes from the form (editable per D1).
+            # Fall back to the Google value if the client didn't send one.
+            if not user_data.get("full_name"):
+                user_data["full_name"] = google_data["fullName"]
+
+            user_data.pop("password", None)   # no password for Google users
+            data["user"] = user_data
+            is_google_signup = True
+
+            # B3: idempotent re-issue — if this email already has a NULL-password
+            # user it is an orphan from a prior failed attempt; just re-issue tokens.
+            # Uses User.every (not User.objects) because the default ActiveUserManager
+            # excludes suspended accounts; their emails still occupy the unique constraint
+            # and would cause a DB-level IntegrityError on save().
+            existing = User.every.filter(email=user_data["email"]).first()
+            if existing:
+                if existing.password:
+                    # Has a real password → was registered via the classic path
+                    return CustomResponse(
+                        general_message="An account with this email already exists. Please sign in normally."
+                    ).get_failure_response()
+                if existing.suspended_at:
+                    # Suspended Google user — do not re-issue tokens
+                    return CustomResponse(
+                        general_message="This account has been suspended."
+                    ).get_failure_response()
+                # Orphan NULL-password user → re-issue tokens without creating a new row
+                try:
+                    res_data = get_auth_token_by_id(existing.id)
+                except CustomException as e:
+                    return CustomResponse(general_message=str(e)).get_failure_response()
+                res_data["data"] = serializers.UserDetailSerializer(existing).data
+                return CustomResponse(response=res_data).get_success_response()
+            # ── End Google sign-up path ──────────────────────────────────────
 
         create_user = serializers.RegisterSerializer(
             data=data, context={"request": request}
@@ -281,11 +419,30 @@ class RegisterDataAPI(APIView):
         if not create_user.is_valid():
             return CustomResponse(message=create_user.errors).get_failure_response()
 
-        user = create_user.save()
-        cache.set(f"db_user_{user.muid}", user, timeout=60)
-        password = request.data["user"]["password"]
-        cache.set(f"flag_register_{user.muid}", True, timeout=5)
-        res_data = get_auth_token(user.muid, password)
+        if not is_google_signup:
+            password = request.data.get("user", {}).get("password")
+            if not password:
+                return CustomResponse(
+                    general_message="Password is required for email registration."
+                ).get_failure_response()
+
+        try:
+            # Save user first — commits to DB so the auth service can find
+            # the user when we request tokens (avoids uncommitted-row problem).
+            user = create_user.save()
+
+            try:
+                if is_google_signup:
+                    # NULL password — use TokenVerificationAPI (no password needed)
+                    res_data = get_auth_token_by_id(user.id)
+                else:
+                    res_data = get_auth_token(user.muid, password)
+            except CustomException:
+                # Auth service failed — clean up the orphaned user
+                user.delete()
+                raise
+        except CustomException as e:
+            return CustomResponse(general_message=str(e)).get_failure_response()
 
         response_data = serializers.UserDetailSerializer(user, many=False).data
 
@@ -296,14 +453,20 @@ class RegisterDataAPI(APIView):
         )
 
         res_data["data"] = response_data
-
         return CustomResponse(response=res_data).get_success_response()
 
 
 class CountryAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:countries", 60 * 10)
+    @extend_schema(
+        tags=['Register'],
+        description="Retrieve Country.",
+        responses={200: serializers.CountrySerializer},
+    )
     def get(self, request):
-        countries = Country.objects.all()
+        countries = Country.objects.values("id", "name")
 
         serializer = serializers.CountrySerializer(countries, many=True)
 
@@ -315,44 +478,107 @@ class CountryAPI(APIView):
 
 
 class StateAPI(APIView):
+    @extend_schema(
+        tags=['Register'],
+        description="Create State.",
+        responses={200: serializers.StateSerializer},
+    )
     def post(self, request):
-        state = State.objects.filter(country_id=request.data.get("country"))
-        serializer = serializers.StateSerializer(state, many=True)
+        country_id = request.data.get("country")
+        cache_key = f"register_states_{country_id}"
+        data = cache.get(cache_key)
+        if data is None:
+            state = State.objects.filter(country_id=country_id).values("id", "name")
+            data = serializers.StateSerializer(state, many=True).data
+            # The id comes from the request body. Only real ids return rows,
+            # so caching non-empty results only keeps the key space bounded
+            # to existing countries.
+            if data:
+                cache.set(cache_key, data, 60 * 10)
 
         return CustomResponse(
             response={
-                "states": serializer.data,
+                "states": data,
             }
         ).get_success_response()
 
 
 class DistrictAPI(APIView):
+    @extend_schema(
+        tags=['Register'],
+        description="Create District.",
+        responses={200: serializers.DistrictSerializer},
+    )
     def post(self, request):
-        district = District.objects.filter(zone__state_id=request.data.get("state"))
-
-        serializer = serializers.DistrictSerializer(district, many=True)
+        state_id = request.data.get("state")
+        cache_key = f"register_districts_{state_id}"
+        data = cache.get(cache_key)
+        if data is None:
+            district = District.objects.filter(zone__state_id=state_id).values(
+                "id", "name"
+            )
+            data = serializers.DistrictSerializer(district, many=True).data
+            if data:  # bounded to real state ids, see StateAPI
+                cache.set(cache_key, data, 60 * 10)
 
         return CustomResponse(
             response={
-                "districts": serializer.data,
+                "districts": data,
             }
         ).get_success_response()
 
 
 class CollegeAPI(APIView):
+    MAX_RESULTS = 20
+    # Large districts (e.g. Bengaluru, Mumbai, Ernakulam) can have 100-200+
+    # affiliated colleges, so a district-scoped browse needs a higher cap
+    # than the typeahead search, not an unbounded queryset.
+    DISTRICT_MAX_RESULTS = 500
+
+    @extend_schema(
+        tags=['Register'],
+        description="Create College.",
+        responses={200: serializers.OrgSerializer},
+    )
     def post(self, request):
+        district_id = request.data.get("district")
+        search_query = request.data.get("search", "").strip()
+
+        # Build base query for colleges in the specified district
         org_queryset = Organization.objects.filter(
-            Q(org_type=OrganizationType.COLLEGE.value),
-            Q(district_id=request.data.get("district")),
+            org_type=OrganizationType.COLLEGE.value,
         )
-        department_queryset = Department.objects.all()
+
+        # Filter by district if provided
+        if district_id:
+            org_queryset = org_queryset.filter(district_id=district_id)
+
+        # Apply search filter if search query is provided
+        if search_query:
+            org_queryset = org_queryset.filter(title__icontains=search_query)
+
+        org_queryset = org_queryset.order_by("title")
+
+        # Cap results for a free-text search (typeahead) or a fully unfiltered
+        # browse (memory safety, since that spans every college nationwide).
+        # A district-scoped browse gets a much higher cap instead of no cap at
+        # all, since some districts have 100-200+ affiliated colleges.
+        if search_query or not district_id:
+            org_queryset = org_queryset[:self.MAX_RESULTS]
+        else:
+            org_queryset = org_queryset[:self.DISTRICT_MAX_RESULTS]
+
+        department_serializer_data = cache.get("register_college_departments")
+        if department_serializer_data is None:
+            department_serializer_data = serializers.OrgSerializer(
+                Department.objects.values("id", "title"), many=True
+            ).data
+            cache.set(
+                "register_college_departments", department_serializer_data, 60 * 10
+            )
 
         college_serializer_data = serializers.OrgSerializer(
-            org_queryset, many=True
-        ).data
-
-        department_serializer_data = serializers.OrgSerializer(
-            department_queryset, many=True
+            org_queryset.values("id", "title"), many=True
         ).data
 
         return CustomResponse(
@@ -364,15 +590,26 @@ class CollegeAPI(APIView):
 
 
 class SchoolAPI(APIView):
+    @extend_schema(
+        tags=['Register'],
+        description="Create School.",
+        responses={200: serializers.OrgSerializer},
+    )
     def post(self, request):
-        org_queryset = Organization.objects.filter(
-            Q(org_type=OrganizationType.SCHOOL.value),
-            Q(district_id=request.data.get("district")),
-        )
+        district_id = request.data.get("district")
+        cache_key = f"register_schools_{district_id}"
+        college_serializer_data = cache.get(cache_key)
+        if college_serializer_data is None:
+            org_queryset = Organization.objects.filter(
+                Q(org_type=OrganizationType.SCHOOL.value),
+                Q(district_id=district_id),
+            ).order_by("title").values("id", "title")
 
-        college_serializer_data = serializers.OrgSerializer(
-            org_queryset, many=True
-        ).data
+            college_serializer_data = serializers.OrgSerializer(
+                org_queryset, many=True
+            ).data
+            if college_serializer_data:  # bounded to real district ids, see StateAPI
+                cache.set(cache_key, college_serializer_data, 60 * 10)
 
         return CustomResponse(
             response={
@@ -382,11 +619,18 @@ class SchoolAPI(APIView):
 
 
 class CommunityAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:communities", 60 * 10)
+    @extend_schema(
+        tags=['Register'],
+        description="Retrieve Community.",
+        responses={200: serializers.OrgSerializer},
+    )
     def get(self, request):
         community_queryset = Organization.objects.filter(
             org_type=OrganizationType.COMMUNITY.value
-        )
+        ).order_by("title").values("id", "title")
 
         community_serializer_data = serializers.OrgSerializer(
             community_queryset, many=True
@@ -398,9 +642,20 @@ class CommunityAPI(APIView):
 
 
 class AreaOfInterestAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:aois", 60 * 10)
+    @extend_schema(
+        tags=['Register'],
+        description="Retrieve Area Of Interest.",
+        responses={200: serializers.AreaOfInterestAPISerializer},
+    )
     def get(self, request):
-        aoi_queryset = InterestGroup.objects.all()
+        # Only "active" IGs should be offered as an interest during registration —
+        # requested/rejected/cancelled ones aren't real, selectable groups yet.
+        aoi_queryset = InterestGroup.objects.filter(status="active").values(
+            "id", "name"
+        )
 
         aoi_serializer_data = serializers.AreaOfInterestAPISerializer(
             aoi_queryset, many=True
@@ -412,10 +667,16 @@ class AreaOfInterestAPI(APIView):
 
 
 class UserEmailVerificationAPI(APIView):
+    @extend_schema(tags=['Register'], description="Create User Email Verification.",
+        responses={200: serializers.UserSerializer},
+    )
     def post(self, request):
         user_email = request.data.get("email")
 
-        if user := User.objects.filter(email=user_email).first():
+        # User.every (not User.objects/ActiveUserManager) — a suspended user's email
+        # still occupies the unique constraint, so it must count as "exists" here too,
+        # otherwise registration proceeds and fails later with a DB IntegrityError.
+        if User.every.filter(email=user_email).exists():
             return CustomResponse(
                 general_message="This email already exists", response={"value": True}
             ).get_success_response()
@@ -426,9 +687,16 @@ class UserEmailVerificationAPI(APIView):
 
 
 class UserCountryAPI(APIView):
-    @method_decorator(cache_page(60 * 10))
+    # Same response for every caller: one fixed key (cache_page keyed on the
+    # query string, so random parameters created unbounded copies).
+    @cache_view_response("register:user_countries", 60 * 10)
+    @extend_schema(
+        tags=['Register'],
+        description="Retrieve User Country.",
+        responses={200: serializers.UserCountrySerializer},
+    )
     def get(self, request):
-        country = Country.objects.all()
+        country = Country.objects.values("name")
 
         if country is None:
             return CustomResponse(
@@ -441,17 +709,27 @@ class UserCountryAPI(APIView):
 
 
 class UserStateAPI(APIView):
+    @extend_schema(
+        tags=['Register'],
+        description="Retrieve User State.",
+        responses={200: serializers.UserStateSerializer},
+    )
     def get(self, request):
-        country_name = request.data.get("country")
+        # GET requests carry params in the query string, not a body — request.data
+        # is empty for a normal GET call, which made this endpoint always report
+        # "No country data available" regardless of what the client sent.
+        country_name = request.query_params.get("country")
 
-        country_object = Country.objects.filter(name=country_name).first()
+        country_id = Country.objects.filter(
+            name=country_name
+        ).values_list("id", flat=True).first()
 
-        if country_object is None:
+        if country_id is None:
             return CustomResponse(
                 general_message="No country data available"
             ).get_success_response()
 
-        state_object = State.objects.filter(country_id=country_object).all()
+        state_object = State.objects.filter(country_id=country_id).values("name")
 
         if len(state_object) == 0:
             return CustomResponse(
@@ -464,17 +742,25 @@ class UserStateAPI(APIView):
 
 
 class UserZoneAPI(APIView):
+    @extend_schema(
+        tags=['Register'],
+        description="Retrieve User Zone.",
+        responses={200: serializers.UserZoneSerializer},
+    )
     def get(self, request):
-        state_name = request.data.get("state")
+        # Same GET/query-param fix as UserStateAPI — request.data is empty on GET.
+        state_name = request.query_params.get("state")
 
-        state_object = State.objects.filter(name=state_name).first()
+        state_id = State.objects.filter(
+            name=state_name
+        ).values_list("id", flat=True).first()
 
-        if state_object is None:
+        if state_id is None:
             return CustomResponse(
                 general_message="No state data available"
             ).get_success_response()
 
-        zone_object = Zone.objects.filter(state_id=state_object).all()
+        zone_object = Zone.objects.filter(state_id=state_id).values("name")
 
         if len(zone_object) == 0:
             return CustomResponse(
@@ -487,6 +773,11 @@ class UserZoneAPI(APIView):
 
 
 class LocationSearchView(APIView):
+    @extend_schema(
+        tags=['Register'],
+        description="Retrieve Location Search.",
+        responses={200: serializers.LocationSerializer},
+    )
     def get(self, request):
         query = request.GET.get("q")
         MAX_RESULTS = 7

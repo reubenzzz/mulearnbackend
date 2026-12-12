@@ -18,7 +18,7 @@ __pycache__/
 */__pycache__/
 */*/__pycache__/
 
-media/
+/media
 
 # Environments #
 .env
@@ -28,3 +28,10 @@ venv/
 .vscode
 .idea
 dump.rdb
+
+static/
+
+.claude
+CLAUDE.md
+latest.sql
+perf/

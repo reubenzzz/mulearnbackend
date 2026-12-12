@@ -48,29 +48,75 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "rest_framework",
     # custom apps
-    "debug_toolbar",
     "utils.apps.UtilsConfig",
     "api.apps.ApiConfig",
     "corsheaders",
     "db",
+    "drf_spectacular",
 ]
 
 MIDDLEWARE = [
+    "corsheaders.middleware.CorsMiddleware",  
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    "debug_toolbar.middleware.DebugToolbarMiddleware",
     "django.middleware.common.CommonMiddleware",
-    "corsheaders.middleware.CorsMiddleware",
     "mulearnbackend.middlewares.UniversalErrorHandlerMiddleware",
 ]
+
+# The debug toolbar instruments every request (SQL capture, panels, template
+# hooks), so it is only loaded in development. Same position in the middleware
+# chain as before.
+if DEBUG:
+    INSTALLED_APPS.insert(INSTALLED_APPS.index("utils.apps.UtilsConfig"), "debug_toolbar")
+    MIDDLEWARE.insert(
+        MIDDLEWARE.index("django.middleware.common.CommonMiddleware"),
+        "debug_toolbar.middleware.DebugToolbarMiddleware",
+    )
 
 ROOT_URLCONF = "mulearnbackend.urls"
 CORS_ALLOW_ALL_ORIGINS = True
 
 REST_FRAMEWORK = {
-    "DEFAULT_RENDERER_CLASSES": ("rest_framework.renderers.JSONRenderer",)
+    "DEFAULT_RENDERER_CLASSES": ("rest_framework.renderers.JSONRenderer",),
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "muLearn API",
+    "DESCRIPTION": "API documentation for the muLearn Platform backend.",
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "COMPONENT_SPLIT_PATCH": True,
+    "COMPONENT_SPLIT_COMMAND": True,
+    "ENUM_NAME_POSTFIX": "_Enum",
+    "SWAGGER_UI_SETTINGS": {
+        "deepLinking": True,
+        "persistAuthorization": True,
+        "displayOperationId": True,
+    },
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"] if not decouple_config("ENABLE_SWAGGER", default=False, cast=bool) else ["rest_framework.permissions.AllowAny"],
+    "SECURITY": [
+        {
+            "jwtAuth": [],
+        }
+    ],
+    "APPEND_COMPONENTS": {
+        "securitySchemes": {
+            "jwtAuth": {
+                "type": "apiKey",
+                "in": "header",
+                "name": "Authorization",
+                "description": 'JWT Token Authentication. Enter **"Bearer \u003ctoken\u003e"**',
+            }
+        }
+    },
+    "SCHEMA_PATH_PREFIX": r"/api/v1/",
+    "POSTPROCESSING_HOOKS": ["utils.spectacular.custom_postprocessing_hook"],
+    "DEFAULT_FORMAT": "json",
+}
+
+
 # paginator settings
 PAGE_SIZE = 10
 TEMPLATES = [
@@ -116,7 +162,13 @@ DATABASES = {
         "PASSWORD": decouple_config("DATABASE_PASSWORD"),
         "HOST": decouple_config("DATABASE_HOST"),
         "PORT": decouple_config("DATABASE_PORT"),
-        "CONN_MAX_AGE": 600,
+        # Must stay 0 under ASGI. Django's ASGIHandler wraps every request in a
+        # ThreadSensitiveContext, so asgiref gives each request its own thread,
+        # and DB connections are thread-local. A non-zero CONN_MAX_AGE tells
+        # close_old_connections() to keep the connection "for reuse" by a thread
+        # that is about to be destroyed, so it leaks until GC finalises it.
+        # With unbounded request concurrency that exhausts max_connections.
+        "CONN_MAX_AGE": 0,
     }
 }
 
@@ -136,6 +188,10 @@ CACHES = {
 
 CELERY_BROKER_URL = f"redis://{REDIS_HOST}:{REDIS_PORT}/2"
 CELERY_RESULT_BACKEND = f"redis://{REDIS_HOST}:{REDIS_PORT}/2"
+# No caller ever reads a task result (.get()/AsyncResult), so storing one per
+# task only fills Redis for the default 24h. A task that does need its result
+# can opt back in with @shared_task(ignore_result=False).
+CELERY_TASK_IGNORE_RESULT = True
 
 # Use the Redis cache as the default cache
 CACHES["default"] = CACHES["redis"]
@@ -159,6 +215,9 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 LOG_PATH = decouple_config("LOGGER_DIR_PATH")
+# Level for the catch-all root logger. It used to be DEBUG, which wrote every
+# debug line from every library to root.log synchronously on the request path.
+LOG_LEVEL = decouple_config("LOG_LEVEL", default="WARNING").upper()
 
 LOGGING = {
     "version": 1,
@@ -200,14 +259,9 @@ LOGGING = {
             "level": "ERROR",
             "propagate": True,
         },
-        "django.db.backends": {
-            "handlers": ["sql_log"],
-            "level": "DEBUG",
-            "propagate": True,
-        },
         "": {
             "handlers": ["root_log"],
-            "level": "DEBUG",
+            "level": LOG_LEVEL,
             "propagate": True,
         },
     },
@@ -218,6 +272,16 @@ LOGGING = {
         },
     },
 }
+
+# Per-query SQL logging is a development aid (it is what the "verify with the
+# sql_log handler" note in CLAUDE.md refers to). Django only emits these records
+# when DEBUG is on, so the logger is only attached then.
+if DEBUG:
+    LOGGING["loggers"]["django.db.backends"] = {
+        "handlers": ["sql_log"],
+        "level": "DEBUG",
+        "propagate": False,
+    }
 
 # Internationalization
 # https://docs.djangoproject.com/en/4.1/topics/i18n/
@@ -265,10 +329,127 @@ RAZORPAY_SECRET = decouple_config("RAZORPAY_SECRET")
 QSEVERSE_BASE_URL = decouple_config("QSEVERSE_BASE_URL")
 QSEVERSE_API_KEY = decouple_config("QSEVERSE_API_KEY")
 
+BACKEND_API_KEY = decouple_config("BACKEND_API_KEY")
+
+# ── Notification dispatch ──────────────────────────────────────────────────
+# 'inline' (default): NotificationService writes synchronously, same as
+# every other write path today. 'celery' is a reserved value for a future
+# async dispatch task — not implemented yet, since Celery isn't reliably
+# running in this deployment; dispatch() falls back to inline if it's set.
+NOTIFICATION_DISPATCH_MODE = decouple_config("NOTIFICATION_DISPATCH_MODE", default="inline")
+
+# Audience size at/above which dispatch() writes a single broadcast_notification
+# row instead of one notification row per recipient (the hybrid fan-out branch —
+# see notification_docs/notification-system-status.md).
+NOTIFICATION_BROADCAST_THRESHOLD = decouple_config("NOTIFICATION_BROADCAST_THRESHOLD", default=500, cast=int)
+
+# TTL for the cached unread notification count (seconds).
+NOTIFICATION_UNREAD_COUNT_CACHE_TTL = decouple_config("NOTIFICATION_UNREAD_COUNT_CACHE_TTL", default=60, cast=int)
+
+# Push notifications (docs/push-notifications.md). FIREBASE_CREDENTIALS is the
+# Firebase service-account JSON (or a path to it); empty disables push without
+# breaking anything. PUSH_ENABLED is a deploy-level switch on top of the admin
+# kill switch.
+FIREBASE_CREDENTIALS = decouple_config("FIREBASE_CREDENTIALS", default="")
+PUSH_ENABLED = decouple_config("PUSH_ENABLED", default=True, cast=bool)
+
 DEFAULT_FILE_STORAGE = "django.core.files.storage.FileSystemStorage"
+
+# Public base URL of the R2 bucket (custom domain). Images are uploaded by the
+# media worker (mulearn-media-worker), which returns a key; the backend only
+# stores that key and builds the public URL from it (see utils/media_keys.py).
+# Upload modules (module -> R2 folder) are defined in utils/media_modules.py.
+# No R2 credentials are needed here.
+# Required (no default): without it image URLs would silently become relative
+# paths that 404, so a missing value must stop startup instead.
+R2_PUBLIC_BASE_URL = decouple_config("R2_PUBLIC_BASE_URL")
 
 import socket
 
 hostname, _, ips = socket.gethostbyname_ex(socket.gethostname())
 INTERNAL_IPS = [f"{ip[:-1]}1" for ip in ips] + ["127.0.0.1", "10.0.2.2"]
 DEFAULT_CHARSET = "utf-8"
+from celery.schedules import crontab
+CELERY_BEAT_SCHEDULE = {
+    'intern-daily-status-cron': {
+        'task': 'mu_celery.intern_cron.intern_daily_status_cron',
+        'schedule': crontab(hour=0, minute=5),
+    },
+    # 18:30 UTC = 00:00 IST: ends tenures whose end_date passed the IST day before.
+    'intern-tenure-end-cron': {
+        'task': 'mu_celery.intern_cron.intern_tenure_end_cron',
+        'schedule': crontab(hour=18, minute=30),
+    },
+    'intern-task-deadline-cron': {
+        'task': 'mu_celery.intern_cron.intern_task_deadline_cron',
+        'schedule': crontab(hour=0, minute=10),
+    },
+    # 18:35 UTC = 00:05 IST the next day, so it fires at the start of the IST
+    # day the monthly review window opens / closes.
+    'intern-monthly-review-window-cron': {
+        'task': 'mu_celery.intern_cron.intern_monthly_review_window_cron',
+        'schedule': crontab(hour=18, minute=35),
+    },
+    'update-alumni-status-cron': {
+        'task': 'mu_celery.alumni_cron.update_alumni_status_cron',
+        'schedule': crontab(hour=0, minute=15),
+    },
+    'transition-mentorship-session-statuses': {
+        'task': 'mu_celery.mentor_tasks.transition_mentorship_session_statuses',
+        'schedule': crontab(minute='*/15'),
+    },
+    'expire-stale-mentor-applications': {
+        'task': 'mu_celery.mentor_tasks.expire_stale_applications',
+        'schedule': crontab(hour=0, minute=20),
+    },
+    'expire-stale-mentor-grants': {
+        'task': 'mu_celery.mentor_tasks.expire_stale_grants',
+        'schedule': crontab(hour=0, minute=25),
+    },
+    'expire-stale-company-jobs': {
+        'task': 'mu_celery.company_tasks.expire_stale_jobs',
+        'schedule': crontab(hour=0, minute=30),
+    },
+    'transition-event-statuses': {
+        'task': 'mu_celery.event_cron.transition_event_statuses_task',
+        'schedule': crontab(hour=0, minute=35),
+    },
+    # Keeps organization.cached_total_karma / .cached_member_count fresh for the
+    # campus search sort. Every 15 minutes: these drive ranking, not correctness,
+    # so some lag is acceptable, but a daily refresh would visibly stale the
+    # leaderboard.
+    'refresh-org-aggregates-cron': {
+        'task': 'mu_celery.org_aggregates_cron.refresh_org_aggregates',
+        'schedule': crontab(minute='*/15'),
+    },
+    # Keeps learning_circle.cached_total_karma / .cached_rank fresh for the
+    # circle detail view's ranking display. Same 15-minute cadence and lag
+    # rationale as refresh-org-aggregates-cron above.
+    'refresh-learning-circle-aggregates-cron': {
+        'task': 'mu_celery.learning_circle_aggregates_cron.refresh_learning_circle_aggregates',
+        'schedule': crontab(minute='*/15'),
+    },
+    'refresh-leaderboards-cron': {
+        'task': 'mu_celery.leaderboard_cron.refresh_leaderboards',
+        'schedule': crontab(hour='0,12', minute=0),  # 00:00 and 12:00 UTC
+    },
+    # Push notifications (docs/push-notifications.md).
+    'push-engagement-hourly': {
+        'task': 'mu_celery.push_tasks.run_engagement',
+        'schedule': crontab(minute=5),
+    },
+    'push-dispatch-due-campaigns': {
+        'task': 'mu_celery.push_tasks.dispatch_due_campaigns',
+        'schedule': crontab(minute='*'),
+    },
+    'push-purge-logs-daily': {
+        'task': 'mu_celery.push_tasks.purge_push_logs',
+        'schedule': crontab(hour=1, minute=40),
+    },
+    # Temporary: checks that celery beat runs. Count goes up by 1 every 60s.
+    # See mu_celery/beat_test_cron.py. Remove once beat is confirmed.
+    'beat-test-counter': {
+        'task': 'mu_celery.beat_test_cron.beat_test_counter',
+        'schedule': 60.0,
+    },
+}

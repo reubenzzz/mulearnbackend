@@ -17,6 +17,9 @@ class ManagementType(Enum):
     CHANNELS = "Channels"
     URL_SHORTENER = "Url Shortener"
     DISCORD_MODERATION = "Discord Moderation"
+    PUSH_NOTIFICATIONS = "Push Notifications"
+    ACHIEVEMENT_MANAGEMENT = "Achievement Management"
+    LC_REPORTS = "LC Reports"
 
     @classmethod
     def get_all_values(cls):
@@ -34,6 +37,7 @@ class RoleType(Enum):
     DISTRICT_CAMPUS_LEAD = "District Campus Lead"
     MENTOR = "Mentor"
     INTERN = "Intern"
+    INTERN_LEAD = "Intern Lead"
     CAMPUS_LEAD = "Campus Lead"
     BOT_DEV = "Bot Dev"
     PRE_MEMBER = "Pre Member"
@@ -44,14 +48,31 @@ class RoleType(Enum):
     IG_LEAD = "IG Lead"
     CAMPUS_ACTIVATION_TEAM = "Campus Activation Team"
     LEAD_ENABLER = "Lead Enabler"
+    MULEARNER = "Mulearner"
+    COMPANY = "Company"
+    COMIC_ADMIN = "Comic Admin"
 
     @classmethod
     def IG_CAMPUS_LEAD_ROLE(cls, ig_code: str):
-        return f"{ig_code} CampusLead"
+        return f"{ig_code} CampusIGLead"
+
+    @classmethod
+    def IG_CAMPUS_COLEAD_ROLE(cls, ig_code: str):
+        return f"{ig_code} CampusIGCoLead"
 
     @classmethod
     def IG_LEAD_ROLE(cls, ig_code: str):
         return f"{ig_code} IGLead"
+
+
+# Roles named on activity-log entries (api/notification/audit.py). Not an
+# access rule: announcements, pushes and the activity log need a verified
+# Admin or the Push Notifications capability (utils.permission.capability_required).
+TEAM_ROLES: tuple[str, ...] = (
+    RoleType.ADMIN.value,
+    RoleType.FELLOW.value,
+    RoleType.ASSOCIATE.value,
+)
 
 
 class OrganizationType(Enum):
@@ -98,6 +119,14 @@ class RefferalType(Enum):
 
 class IntegrationType(Enum):
     KKEM = "DWMS"
+
+
+class InterestGroupStatus(Enum):
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+    REQUESTED = "requested"
+    CANCELLED = "cancelled"
+    REJECTED = "rejected"
 
 
 class TasksTypesHashtag(Enum):
@@ -192,6 +221,16 @@ class LearningCircleRecurrenceType(Enum):
         return [member.value for member in cls]
 
 
+class UnitType(Enum):
+    LEVEL = "level"
+    KARMA = "karma"
+    TASK = "task"
+
+    @classmethod
+    def get_all_values(cls):
+        return [member.value for member in cls]
+
+
 DEFAULT_HACKATHON_FORM_FIELDS = {
     "name": "system",
     "gender": "system",
@@ -203,3 +242,125 @@ DEFAULT_HACKATHON_FORM_FIELDS = {
     "linkedin": "input",
     "bio": "input",
 }
+
+
+class SocialPlatformType(Enum):
+    INSTAGRAM = "instagram"
+    LINKEDIN = "linkedin"
+    TWITTER = "twitter"
+    FACEBOOK = "facebook"
+    YOUTUBE = "youtube"
+    DISCORD = "discord"
+    GITHUB = "github"
+    WEBSITE = "website"
+    OTHER = "other"
+
+    @classmethod
+    def get_all_values(cls):
+        return [member.value for member in cls]
+
+class InternHashtag(Enum):
+    DAILY_LOG_KARMA = 0
+    DAILY_LOG_HASHTAG = "#intern-daily-log"
+    MONTHLY_REVIEW_KARMA = 0
+    MONTHLY_REVIEW_HASHTAG = "#intern-monthly-review"
+    TASK_VERIFIED_HASHTAG = "#intern-task-verified"
+
+class InternKarmaSource(Enum):
+    """source in intern_karma_activity_log: what the karma was given for."""
+    TASK_VERIFIED = "TASK_VERIFIED"
+    DAILY_LOG = "DAILY_LOG"
+    MONTHLY_REVIEW = "MONTHLY_REVIEW"
+
+class InternGuild(Enum):
+    FRONTEND = "Frontend Guild"
+    BACKEND = "Backend Guild"
+    DESIGN = "Design Guild"
+    MOBILE = "Mobile Guild"
+
+    @classmethod
+    def get_all_values(cls):
+        return [member.value for member in cls]
+
+class InternTaskStatus(Enum):
+    NOT_STARTED = "NOT_STARTED"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    WAITING_FOR_REVIEW = "WAITING_FOR_REVIEW"
+    ON_HOLD = "ON_HOLD"
+    OVERDUE = "OVERDUE"
+
+    @classmethod
+    def intern_editable(cls):
+        """Statuses an intern can set manually."""
+        return [cls.IN_PROGRESS.value, cls.COMPLETED.value, cls.ON_HOLD.value, cls.WAITING_FOR_REVIEW.value]
+
+    @classmethod
+    def get_all_values(cls):
+        return [member.value for member in cls]
+
+class InternTaskComplexity(Enum):
+    LOW = ("LOW", 1)
+    MEDIUM = ("MEDIUM", 2)
+    HIGH = ("HIGH", 3)
+    CRITICAL = ("CRITICAL", 5)
+
+class InternSubmissionStatus(Enum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+class InternLeaveType(Enum):
+    SICK = "SICK"
+    CASUAL = "CASUAL"
+    EMERGENCY = "EMERGENCY"
+    WFH = "WFH"
+
+class InternLeaveStatus(Enum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
+
+class InternStatus(Enum):
+    """
+    An intern's standing in a team membership. ON_LEAVE only comes from approved
+    leave; INACTIVE from the tenure ending (current row) or from a row ending
+    (deactivation, reassign). AT_RISK is set (and cleared) only by a Lead or
+    Admin; nothing sets it automatically.
+    """
+    ACTIVE = "ACTIVE"
+    AT_RISK = "AT_RISK"
+    ON_LEAVE = "ON_LEAVE"
+    INACTIVE = "INACTIVE"
+
+
+class InternHistoryEntity(Enum):
+    """What an intern_history row points at (entity_type); entity_id is that row's id."""
+    MEMBERSHIP = "MEMBERSHIP"  # user_intern_team_link
+
+
+class InternHistoryAction(Enum):
+    """Actions an Admin or Lead takes on an intern, recorded in intern_history."""
+    ONBOARDED = "ONBOARDED"
+    STATUS_CHANGED = "STATUS_CHANGED"
+    LEAD_ADDED = "LEAD_ADDED"
+    LEAD_REMOVED = "LEAD_REMOVED"
+    DEACTIVATED = "DEACTIVATED"
+    REASSIGNED = "REASSIGNED"
+    END_DATE_CHANGED = "END_DATE_CHANGED"
+    TENURE_ENDED = "TENURE_ENDED"   # by the daily tenure job (actor SYSTEM)
+
+
+class InternActorRole(Enum):
+    """action_by_role in intern_history: the actor's role at the time."""
+    ADMIN = "ADMIN"
+    LEAD = "LEAD"
+    SYSTEM = "SYSTEM"   # cron jobs; action_by is null
+
+
+# Old name, still used by the guild-based modules (leaderboard, minutes) and
+# the code not yet moved to teams. Remove once nothing imports it.
+InternGuildStatus = InternStatus
+

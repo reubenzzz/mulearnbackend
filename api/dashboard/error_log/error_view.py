@@ -9,7 +9,9 @@ from utils.permission import CustomizePermission, role_required
 from utils.response import CustomResponse
 from utils.types import RoleType
 
-from .log_helper import ManageURLPatterns, logHandler
+from .log_helper import get_log_handler
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiResponse
+from rest_framework import serializers as s
 
 
 class DownloadErrorLogAPI(APIView):
@@ -17,6 +19,9 @@ class DownloadErrorLogAPI(APIView):
 
     @role_required(
         [RoleType.ADMIN.value, RoleType.FELLOW.value, RoleType.TECH_TEAM.value]
+    )
+    @extend_schema(tags=['Dashboard - Error Log'], description="Retrieve Download Error Log.",
+        responses={200: OpenApiResponse(description="Binary log file download (application/octet-stream)")},
     )
     def get(self, request, log_name):
         error_log = f"{settings.LOG_PATH}/{log_name}.log"
@@ -36,6 +41,14 @@ class ViewErrorLogAPI(APIView):
 
     @role_required(
         [RoleType.ADMIN.value, RoleType.FELLOW.value, RoleType.TECH_TEAM.value]
+    )
+    @extend_schema(tags=['Dashboard - Error Log'], description="Retrieve View Error Log.",
+        responses={200: inline_serializer("ErrorLogViewResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(default={}),
+            "response": s.CharField(help_text="Raw log file contents as a string"),
+        })},
     )
     def get(self, request, log_name):
         error_log = f"{settings.LOG_PATH}/{log_name}.log"
@@ -59,6 +72,9 @@ class ClearErrorLogAPI(APIView):
 
     @role_required(
         [RoleType.ADMIN.value, RoleType.FELLOW.value, RoleType.TECH_TEAM.value]
+    )
+    @extend_schema(tags=['Dashboard - Error Log'], description="Create Clear Error Log.",
+        responses={200: OpenApiResponse(description="Log file cleared successfully")},
     )
     def post(self, request, log_name):
         error_log = f"{settings.LOG_PATH}/{log_name}.log"
@@ -103,6 +119,17 @@ class LoggerAPI(APIView):
     @role_required(
         [RoleType.ADMIN.value, RoleType.FELLOW.value, RoleType.TECH_TEAM.value]
     )
+    @extend_schema(tags=['Dashboard - Error Log'], description="Retrieve Logger.",
+        responses={200: inline_serializer("ErrorLogLoggerResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(default={}),
+            "response": s.ListField(
+                child=s.DictField(),
+                help_text="Parsed list of structured error log entries",
+            ),
+        })},
+    )
     def get(self, request):
         """
         Get the error logs.
@@ -122,17 +149,26 @@ class LoggerAPI(APIView):
         """
         error_log = f"{settings.LOG_PATH}/error.log"
         try:
-            with open(error_log, "r") as file:
-                log_data = file.read()
+            log_handler = get_log_handler(error_log)
         except IOError as e:
             return CustomResponse(response=str(e)).get_failure_response()
 
-        log_handler = logHandler(log_data)
         formatted_errors = log_handler.parse_logs()
         return CustomResponse(response=formatted_errors).get_success_response()
 
     @role_required(
         [RoleType.ADMIN.value, RoleType.FELLOW.value, RoleType.TECH_TEAM.value]
+    )
+    @extend_schema(tags=['Dashboard - Error Log'], description="Partially update Logger.",
+        responses={200: inline_serializer("ErrorLogPatchResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(default={}),
+            "response": s.CharField(
+                default="Updated patch list",
+                help_text="Confirmation string indicating the patch list was updated",
+            ),
+        })},
     )
     def patch(self, request, error_id):
         """
@@ -170,6 +206,21 @@ class ErrorGraphAPI(APIView):
     @role_required(
         [RoleType.ADMIN.value, RoleType.FELLOW.value, RoleType.TECH_TEAM.value]
     )
+    @extend_schema(tags=['Dashboard - Error Log'], description="Retrieve Error Graph.",
+        responses={200: inline_serializer("ErrorLogGraphResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(default={}),
+            "response": inline_serializer("ErrorLogGraphData", fields={
+                "heatmap": s.DictField(help_text="URL hit frequency map keyed by endpoint"),
+                "incident_info": s.DictField(help_text="Summary counts of incidents"),
+                "affected_users": s.ListField(
+                    child=s.CharField(),
+                    help_text="List of user identifiers affected by logged errors",
+                ),
+            }),
+        })},
+    )
     def get(self, request):
         """
         Handle the GET request to retrieve formatted error data.
@@ -184,10 +235,7 @@ class ErrorGraphAPI(APIView):
         try:
             error_log = f"{settings.LOG_PATH}/error.log"
 
-            with open(error_log, "r") as file:
-                log_data = file.read()
-
-            log_handler = logHandler(log_data)
+            log_handler = get_log_handler(error_log)
 
             formatted_errors = {
                 "heatmap": log_handler.get_urls_heatmap(),
@@ -217,6 +265,17 @@ class ErrorTabAPI(APIView):
     @role_required(
         [RoleType.ADMIN.value, RoleType.FELLOW.value, RoleType.TECH_TEAM.value]
     )
+    @extend_schema(tags=['Dashboard - Error Log'], description="Retrieve Error Tab.",
+        responses={200: inline_serializer("ErrorLogTabResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(default={}),
+            "response": s.ListField(
+                child=s.DictField(),
+                help_text="Parsed list of structured error log entries",
+            ),
+        })},
+    )
     def get(self, request):
         """
         Handle the GET request to retrieve grouped URL patterns.
@@ -231,14 +290,10 @@ class ErrorTabAPI(APIView):
         try:
             error_log = f"{settings.LOG_PATH}/error.log"
 
-            with open(error_log, "r") as file:
-                log_data = file.read()
-
-            log_handler = logHandler(log_data)
+            log_handler = get_log_handler(error_log)
             parsed_errors = log_handler.parse_logs()
-        
-            urlpatterns = ManageURLPatterns().urlpatterns
-            grouped_patterns = ManageURLPatterns.group_patterns(urlpatterns)
+            # (The URL patterns used to be walked and grouped here too, but
+            # the result was never returned; dropped.)
 
             return CustomResponse(response=parsed_errors).get_success_response()
 

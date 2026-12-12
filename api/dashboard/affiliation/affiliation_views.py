@@ -1,12 +1,15 @@
 from rest_framework.views import APIView
 
-from db.organization import OrgAffiliation
+from django.db.models import Count, OuterRef, Subquery
+from django.db.models.functions import Coalesce
+from db.organization import OrgAffiliation, Organization
 from utils.permission import CustomizePermission, JWTUtils
 from utils.permission import role_required
 from utils.response import CustomResponse
 from utils.types import RoleType
 from utils.utils import CommonUtils
 from .serializers import AffiliationCUDSerializer, AffiliationListSerializer
+from drf_spectacular.utils import extend_schema
 
 
 
@@ -16,8 +19,21 @@ from .serializers import AffiliationCUDSerializer, AffiliationListSerializer
 class AffiliationCRUDAPI(APIView):
     authentication_classes = [CustomizePermission]
 
+    @extend_schema(
+        tags=['Dashboard - Affiliation'],
+        description="Retrieve Affiliation C R U D.",
+        responses={200: AffiliationListSerializer},
+    )
     def get(self, request):
-        affiliation = OrgAffiliation.objects.all()
+        # created_by / updated_by joined and the organization count as a
+        # correlated subquery: they were three queries per row.
+        org_count = (
+            Organization.objects.filter(affiliation=OuterRef("pk"))
+            .order_by().values("affiliation").annotate(n=Count("id")).values("n")
+        )
+        affiliation = OrgAffiliation.objects.select_related(
+            "created_by", "updated_by"
+        ).annotate(organization_count_value=Coalesce(Subquery(org_count), 0))
         paginated_queryset = CommonUtils.get_paginated_queryset(
             affiliation,
             request,
@@ -39,6 +55,12 @@ class AffiliationCRUDAPI(APIView):
         )
 
     @role_required([RoleType.ADMIN.value])
+    @extend_schema(
+        tags=['Dashboard - Affiliation'],
+        description="Create Affiliation C R U D.",
+        request=AffiliationCUDSerializer,
+        responses={200: AffiliationListSerializer},
+    )
     def post(self, request):
 
         user_id = JWTUtils.fetch_user_id(request)
@@ -63,6 +85,11 @@ class AffiliationCRUDAPI(APIView):
         ).get_failure_response()
 
     @role_required([RoleType.ADMIN.value])
+    @extend_schema(
+        tags=['Dashboard - Affiliation'],
+        description="Update Affiliation C R U D.",
+        responses={200: AffiliationCUDSerializer},
+    )
     def put(self, request, affiliation_id):
 
         user_id = JWTUtils.fetch_user_id(request)
@@ -94,6 +121,9 @@ class AffiliationCRUDAPI(APIView):
         ).get_failure_response()
 
     @role_required([RoleType.ADMIN.value])
+    @extend_schema(tags=['Dashboard - Affiliation'], description="Delete Affiliation C R U D.",
+        responses={200: AffiliationListSerializer},
+    )
     def delete(self, request, affiliation_id):
 
         affiliation = OrgAffiliation.objects.filter(

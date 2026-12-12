@@ -5,7 +5,16 @@ from celery import Celery
 # Set the default Django settings module for the 'celery' program.
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "mulearnbackend.settings")
 
-app = Celery("mulearnbackend")
+app = Celery(
+    "mulearnbackend",
+    include=[
+        "mu_celery.alumni_cron",
+        "mu_celery.org_aggregates_cron",
+        "mu_celery.learning_circle_aggregates_cron",
+        "mu_celery.push_tasks",
+        "mu_celery.beat_test_cron",
+    ],
+)
 
 # Using a string here means the worker doesn't have to serialize
 # the configuration object to child processes.

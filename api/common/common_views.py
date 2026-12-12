@@ -12,14 +12,40 @@ from db.learning_circle import UserCircleLink
 from db.organization import Organization,Department,District,State,Country
 from db.task import InterestGroup, KarmaActivityLog, Level, TaskList, UserIgLink
 from db.user import User, UserRoleLink
+from utils.permission import CustomizePermission, capability_required
 from utils.response import CustomResponse
-from utils.types import IntegrationType, OrganizationType, RoleType
+from utils.types import IntegrationType, ManagementType, OrganizationType, RoleType
 from utils.utils import CommonUtils
 from .serializer import StudentInfoSerializer, CollegeInfoSerializer, LearningCircleEnrollmentSerializer, \
     UserLeaderboardSerializer,OrgSerializer,DistrictSerializer,StateSerializer,CountrySerializer, LcDetailsSerializer, \
     LcListSerializer
+from api.dashboard.ig.dash_ig_serializer import InterestGroupSerializer
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiResponse
+from rest_framework import serializers as s
 
 class LcDetailsAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc Details.",
+        responses={200: inline_serializer("CommonLcDetailsResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": inline_serializer("CommonLcDetailsData", fields={
+                "name": s.CharField(),
+                "circle_code": s.CharField(),
+                "note": s.CharField(allow_null=True),
+                "day": s.CharField(allow_null=True),
+                "college": s.CharField(allow_null=True),
+                "members": s.ListField(child=s.DictField()),
+                "rank": s.IntegerField(allow_null=True),
+                "total_karma": s.IntegerField(),
+                "ig_id": s.CharField(),
+                "ig_name": s.CharField(),
+                "ig_code": s.CharField(),
+            }),
+        })},
+    )
     def get(self, request, circle_id):
         learning_circle = LearningCircle.objects.filter(id=circle_id).first()
 
@@ -32,6 +58,28 @@ class LcDetailsAPI(APIView):
         return CustomResponse(response=serializer.data).get_success_response()
 
 class LcListAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc List.",
+        responses={200: inline_serializer("CommonLcListResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": s.ListField(child=inline_serializer("CommonLcListItem", fields={
+                "id": s.CharField(),
+                "name": s.CharField(),
+                "ig_name": s.CharField(),
+                "org_name": s.CharField(allow_null=True),
+                "member_count": s.IntegerField(),
+                "members": s.ListField(child=s.DictField(), allow_null=True),
+                "meet_place": s.CharField(allow_null=True),
+                "meet_time": s.CharField(allow_null=True),
+                "lead_name": s.CharField(allow_null=True),
+                "karma": s.IntegerField(),
+            })),
+            "pagination": s.DictField(child=s.IntegerField()),
+        })},
+    )
     def get(self, request):
         all_circles = LearningCircle.objects.all()
         
@@ -68,6 +116,26 @@ class LcListAPI(APIView):
 
     
 class LcDashboardAPI(APIView):
+    @extend_schema(tags=['Common'], description="Retrieve Lc Dashboard.",
+        responses={200: inline_serializer("CommonLcDashboardResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": inline_serializer("CommonLcDashboardData", fields={
+                "lc_count": s.IntegerField(help_text="Total number of learning circles"),
+                "total_enrollment": s.IntegerField(help_text="Total college-student enrollments"),
+                "circle_count_by_ig": s.ListField(
+                    child=inline_serializer("CommonLcDashboardIgStat", fields={
+                        "name": s.CharField(),
+                        "total_circles": s.IntegerField(),
+                        "total_users": s.IntegerField(),
+                    }),
+                    help_text="Circle and user counts grouped by interest group",
+                ),
+                "unique_users": s.IntegerField(help_text="Number of unique enrolled users"),
+            }),
+        })},
+    )
     def get(self, request):
         date = request.query_params.get("date")
         if date:
@@ -198,6 +266,14 @@ class LcDashboardAPI(APIView):
 
 
 class LcReportAPI(APIView):
+    # Lists members' email and KKEM dwms_id: reporting team only.
+    authentication_classes = [CustomizePermission]
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc Report.",
+        responses={200: StudentInfoSerializer},
+    )
+    @capability_required(ManagementType.LC_REPORTS.value)
     def get(self, request):
         date = request.query_params.get('date')
         if date:
@@ -282,6 +358,14 @@ class LcReportAPI(APIView):
 
 
 class LcReportDownloadAPI(APIView):
+    # Lists members' email and KKEM dwms_id: reporting team only.
+    authentication_classes = [CustomizePermission]
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc Report Download.",
+        responses={200: StudentInfoSerializer},
+    )
+    @capability_required(ManagementType.LC_REPORTS.value)
     def get(self, request):
         student_info = (
             UserCircleLink.objects.filter(
@@ -320,38 +404,35 @@ class LcReportDownloadAPI(APIView):
 
 
 class CollegeWiseLcReport(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve College Wise Lc Report.",
+        responses={200: CollegeInfoSerializer},
+    )
     def get(self, request):
+        # learning_circle_count was a correlated subquery that re-grouped every
+        # learning circle once per college title (about 10 s here). Counting
+        # distinct circle ids in the same grouped query gives the same number:
+        # the join to user_circle_link repeats a circle once per link, and
+        # DISTINCT removes the repeats. (The old prefetch_related did nothing
+        # on a .values() query.)
         date = request.query_params.get('date')
         if date:
-            lc_query = (
-                LearningCircle.objects.filter(org__org_type=OrganizationType.COLLEGE.value, created_at__date=date)
-                .select_related("org")
-                .prefetch_related("user_circle_link_circle__user")
+            lc_query = LearningCircle.objects.filter(
+                org__org_type=OrganizationType.COLLEGE.value, created_at__date=date
             )
-            learning_circle_count_subquery = (lc_query.values(org_title=F("org__title"))
-                                              .annotate(learning_circle_count=Count("id"))
-                                              .filter(org_title=OuterRef("org_title"))
-                                              .values("learning_circle_count")
-            [:1])
             learning_circles_info = (lc_query.values(org_title=F("org__title"))
                                      .annotate(
-                learning_circle_count=Subquery(learning_circle_count_subquery),
+                learning_circle_count=Count("id", distinct=True),
                 user_count=Count("user_circle_link_circle__user"),
             ).order_by("org_title"))
         else:
-            lc_query = (
-                LearningCircle.objects.filter(org__org_type=OrganizationType.COLLEGE.value)
-                .select_related("org")
-                .prefetch_related("user_circle_link_circle__user")
+            lc_query = LearningCircle.objects.filter(
+                org__org_type=OrganizationType.COLLEGE.value
             )
-            learning_circle_count_subquery = (lc_query.values(org_title=F("org__title"))
-                                              .annotate(learning_circle_count=Count("id"))
-                                              .filter(org_title=OuterRef("org_title"))
-                                              .values("learning_circle_count")
-            [:1])
             learning_circles_info = (lc_query.values(org_title=F("org__title"))
                                      .annotate(
-                learning_circle_count=Subquery(learning_circle_count_subquery),
+                learning_circle_count=Count("id", distinct=True),
                 user_count=Count("user_circle_link_circle__user"),
             ).order_by("org_title"))
 
@@ -371,21 +452,23 @@ class CollegeWiseLcReport(APIView):
 
 
 class CollegeWiseLcReportCSV(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve College Wise Lc Report C S V.",
+        responses={200: CollegeInfoSerializer},
+    )
     def get(self, request):
-        learning_circle_count_subquery = (
-            LearningCircle.objects.filter(org__org_type=OrganizationType.COLLEGE.value)
-            .values(org_title=F("org__title"))
-            .annotate(learning_circle_count=Count("id"))
-            .filter(org_title=OuterRef("org_title"))
-            .values("learning_circle_count")
-            [:1]
-        )
-
+        # learning_circle_count was a correlated subquery that re-grouped every
+        # learning circle once per college title (about 10 s here). Counting
+        # distinct circle ids in the same grouped query gives the same number:
+        # the join to user_circle_link repeats a circle once per link, and
+        # DISTINCT removes the repeats. (The old prefetch_related did nothing
+        # on a .values() query.)
         learning_circles_info = (
             LearningCircle.objects.filter(org__org_type=OrganizationType.COLLEGE.value)
             .values(org_title=F("org__title"))
             .annotate(
-                learning_circle_count=Subquery(learning_circle_count_subquery),
+                learning_circle_count=Count("id", distinct=True),
                 user_count=Count("user_circle_link_circle__user"),
             )
             .order_by("org_title")
@@ -405,7 +488,15 @@ class CollegeWiseLcReportCSV(APIView):
 
 
 class LearningCircleEnrollment(APIView):
+    # Lists members' email and KKEM dwms_id: reporting team only.
+    authentication_classes = [CustomizePermission]
 
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Learning Circle Enrollment.",
+        responses={200: LearningCircleEnrollmentSerializer},
+    )
+    @capability_required(ManagementType.LC_REPORTS.value)
     def get(self, request):
         total_no_enrollment = (UserCircleLink.objects.filter(accepted=True,
                                                              user__user_organization_link_user__org__org_type=OrganizationType.COLLEGE.value).values(
@@ -453,6 +544,14 @@ class LearningCircleEnrollment(APIView):
 
 
 class LearningCircleEnrollmentCSV(APIView):
+    # Lists members' email and KKEM dwms_id: reporting team only.
+    authentication_classes = [CustomizePermission]
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Learning Circle Enrollment C S V.",
+        responses={200: LearningCircleEnrollmentSerializer},
+    )
+    @capability_required(ManagementType.LC_REPORTS.value)
     def get(self, request):
         total_no_enrollment = (UserCircleLink.objects.filter(accepted=True,
                                                              user__user_organization_link_user__org__org_type=OrganizationType.COLLEGE.value).values(
@@ -500,51 +599,78 @@ class LearningCircleEnrollmentCSV(APIView):
 
 
 class GlobalCountAPI(APIView):
+    @extend_schema(tags=['Common'], description="Retrieve Global Count.",
+        responses={200: inline_serializer("CommonGlobalCountResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": inline_serializer("CommonGlobalCountData", fields={
+                "members": s.IntegerField(help_text="Total registered user count"),
+                "org_type_counts": s.ListField(
+                    child=inline_serializer("CommonOrgTypeCount", fields={
+                        "org_type": s.CharField(),
+                        "org_count": s.IntegerField(),
+                    }),
+                    help_text="Count of organisations per type (college, company, community)",
+                ),
+                "enablers_mentors_count": s.ListField(
+                    child=inline_serializer("CommonRoleCount", fields={
+                        "role__title": s.CharField(),
+                        "role_count": s.IntegerField(),
+                    }),
+                    help_text="Count of users with enabler / mentor roles",
+                ),
+                "ig_count": s.IntegerField(help_text="Total interest group count"),
+                "learning_circle_count": s.IntegerField(help_text="Total learning circle count"),
+            }),
+        })},
+    )
     def get(self, request):
-        members_count = User.objects.all().count()
-        org_type_counts = (
-            Organization.objects.filter(
-                org_type__in=[
-                    OrganizationType.COLLEGE.value,
-                    OrganizationType.COMPANY.value,
-                    OrganizationType.COMMUNITY.value,
-                ]
-            )
-            .values("org_type")
-            .annotate(org_count=Coalesce(Count("org_type"), 0))
+        # Same five counts as the landing-stats websocket, served from the same
+        # short-lived cache (see LandingStats in common_consumer.py) instead of
+        # five full-table aggregates per anonymous request.
+        from api.common.common_consumer import landing_stats
+
+        data = landing_stats.snapshot(
+            [
+                "members",
+                "org_type_counts",
+                "enablers_mentors_count",
+                "ig_count",
+                "learning_circle_count",
+            ]
         )
-
-        enablers_mentors_count = (
-            UserRoleLink.objects.filter(
-                role__title__in=[RoleType.MENTOR.value, RoleType.ENABLER.value]
-            )
-            .values("role__title")
-            .annotate(role_count=Coalesce(Count("role__title"), 0))
-        )
-
-        interest_groups_count = InterestGroup.objects.all().count()
-        learning_circles_count = LearningCircle.objects.all().count()
-
-        data = {
-            "members": members_count,
-            "org_type_counts": org_type_counts,
-            "enablers_mentors_count": enablers_mentors_count,
-            "ig_count": interest_groups_count,
-            "learning_circle_count": learning_circles_count,
-        }
         return CustomResponse(response=data).get_success_response()
 
 
 class GTASANDSHOREAPI(APIView):
+    @extend_schema(tags=['Common'], description="Retrieve G T A S A N D S H O R E.",
+        responses={200: inline_serializer("CommonGtasandshoreResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": s.DictField(
+                child=s.IntegerField(),
+                help_text="Map of normalised college name → submission count from devfolio",
+            ),
+        })},
+    )
     def get(self, request):
-        response = requests.get('https://devfolio.vez.social/rank')
-        if response.status_code == 200:
-            # Save JSON response to a local file
-            with open('response.json', 'w') as json_file:
-                json.dump(response.json(), json_file)
+        # The last good response is kept in response.json as a fallback when the
+        # ranking service is down. It used to be written and then read back on
+        # every request; now the live data is used directly and the file is
+        # only read when the service fails.
+        data = None
+        try:
+            response = requests.get('https://devfolio.vez.social/rank', timeout=(3, 10))
+            if response.status_code == 200:
+                data = response.json()
+        except (requests.exceptions.RequestException, ValueError):
+            data = None
 
-            with open('response.json', 'r') as file:
-                data = json.load(file)
+        if data is not None:
+            with open('response.json', 'w') as json_file:
+                json.dump(data, json_file)
         else:
             with open('response.json', 'r') as file:
                 data = json.load(file)
@@ -566,22 +692,119 @@ class GTASANDSHOREAPI(APIView):
 
 
 class UserProfilePicAPI(APIView):
+    @extend_schema(tags=['Common'], description="Retrieve User Profile Pic.",
+        responses={200: inline_serializer("CommonUserProfilePicResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": inline_serializer("CommonUserProfilePicData", fields={
+                "image": s.CharField(allow_null=True, help_text="URL or path to the user's profile picture"),
+            }),
+        })},
+    )
     def get(self, request, muid):
-        user = User.objects.filter(muid=muid).annotate(image=F("profile_pic")).values("image")
-        return CustomResponse(response=user).get_success_response()
+        user = User.objects.filter(muid=muid).first()
+        if user is None:
+            return CustomResponse(general_message='User not found').get_failure_response()
+        
+        return CustomResponse(response={'image': user.profile_pic}).get_success_response()
 
 
 class ListIGAPI(APIView):
 
+    @extend_schema(tags=['Common'], description="Retrieve List I G.",
+        responses={200: inline_serializer("CommonListIGResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": s.ListField(
+                child=inline_serializer("CommonListIGItem", fields={
+                    "name": s.CharField(help_text="Interest group name"),
+                }),
+                help_text="All interest groups",
+            ),
+        })},
+    )
     def get(self, request):
-        return CustomResponse(response=InterestGroup.objects.all().values("name")).get_success_response()
+        from utils.types import InterestGroupStatus
+        return CustomResponse(response=InterestGroup.objects.filter(status=InterestGroupStatus.ACTIVE.value).values("name")).get_success_response()
+
+
+class IGDetailAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve I G Detail.",
+        responses={200: InterestGroupSerializer},
+    )
+    def get(self, request, pk):
+        from api.dashboard.ig.dash_ig_serializer import InterestGroupSerializer
+        from utils.types import InterestGroupStatus
+
+        ig_data = (
+            InterestGroup.objects.prefetch_related("user_ig_link_ig")
+            .filter(id=pk, status=InterestGroupStatus.ACTIVE.value)
+            .first()
+        )
+
+        if not ig_data:
+            return CustomResponse(
+                general_message="Interest Group Not Found"
+            ).get_failure_response()
+
+        # Public endpoint: never expose lead/mentor/think-tank emails.
+        serializer = InterestGroupSerializer(
+            ig_data, many=False, context={"strip_emails": True}
+        )
+        return CustomResponse(
+            response={"interestGroup": serializer.data}
+        ).get_success_response()
 class ListAllLevelInfo(APIView):
+    @extend_schema(tags=['Common'], description="Retrieve List All Level Info.",
+        responses={200: inline_serializer("CommonListAllLevelInfoResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": s.ListField(
+                child=inline_serializer("CommonLevelItem", fields={
+                    "name": s.CharField(help_text="Level name"),
+                    "tasks": s.ListField(
+                        child=inline_serializer("CommonLevelTask", fields={
+                            "task_name": s.CharField(),
+                            "discord_link": s.CharField(allow_null=True),
+                            "hashtag": s.CharField(allow_null=True),
+                            "active": s.BooleanField(),
+                            "completed": s.BooleanField(),
+                            "karma": s.IntegerField(),
+                            "task_description": s.CharField(allow_null=True),
+                            "interest_group": inline_serializer("CommonLevelTaskIG", fields={
+                                "id": s.CharField(allow_null=True),
+                                "name": s.CharField(allow_null=True),
+                            }),
+                            "submission_channel": inline_serializer("CommonLevelTaskChannel", fields={
+                                "id": s.CharField(allow_null=True),
+                                "name": s.CharField(allow_null=True),
+                                "discord_id": s.CharField(allow_null=True),
+                            }),
+                        }),
+                    ),
+                }),
+                help_text="Levels with their associated tasks",
+            ),
+        })},
+    )
     def get(self, request):
 
         levels = Level.objects.all().order_by("level_order")
+        # Active tasks of every level in one query (this was one per level),
+        # grouped here keeping the order the database returns them in.
+        tasks_by_level = {}
+        for task in TaskList.objects.filter(
+            level__isnull=False, active=True
+        ).select_related("ig", "channel"):
+            tasks_by_level.setdefault(task.level_id, []).append(task)
         response = []
         for level in levels:
-            tasks = TaskList.objects.filter(level=level).select_related("ig", "channel")
+            tasks = tasks_by_level.get(level.id, [])
             task_list = []
             for task in tasks:
                 task_list.append({
@@ -610,6 +833,26 @@ class ListAllLevelInfo(APIView):
 
 class ListTopIgUsersAPI(APIView):
 
+    @extend_schema(tags=['Common'], description="Retrieve List Top Ig Users.",
+        responses={200: inline_serializer("CommonListTopIgUsersResponse", fields={
+            "hasError": s.BooleanField(default=False),
+            "statusCode": s.IntegerField(default=200),
+            "message": s.DictField(child=s.CharField(), default={}),
+            "response": s.ListField(
+                child=inline_serializer("CommonTopIgUserItem", fields={
+                    "userid": s.CharField(help_text="User UUID"),
+                    "muid": s.CharField(help_text="User unique identifier"),
+                    "full_name": s.CharField(),
+                    "ig_karma": s.IntegerField(help_text="Total karma earned in the requested interest groups"),
+                    "igs": s.ListField(
+                        child=s.CharField(),
+                        help_text="All interest group names the user belongs to",
+                    ),
+                }),
+                help_text="Top 100 users ranked by karma in the requested interest groups",
+            ),
+        })},
+    )
     def get(self, request):
         ig_name = request.query_params.getlist("ig_name", [])
 
@@ -653,15 +896,43 @@ class ListTopIgUsersAPI(APIView):
 
 
 class BekenAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Beken.",
+        responses={200: UserLeaderboardSerializer},
+    )
     def get(self, request):
-        user_info = User.objects.exclude(
-            user_role_link_user__role__title__in=[RoleType.ENABLER.value, RoleType.MENTOR.value]).order_by(
-            '-wallet_user__karma')[:100]
-        data = UserLeaderboardSerializer(user_info, many=True)
-        return CustomResponse(response=data.data).get_success_response()
+        # Public, no parameters: one fixed cache key, rebuilt at most every five
+        # minutes behind the leaderboard stampede guard.
+        from api.leaderboard.leaderboard_view import get_or_rebuild_leaderboard
+
+        data = get_or_rebuild_leaderboard(
+            "leaderboard:public:top100", self._build, timeout=60 * 5
+        )
+        return CustomResponse(response=data).get_success_response()
+
+    @staticmethod
+    def _build():
+        # select_related / prefetch_related cover everything the serializer
+        # reads; without them this was 3 queries per row (301 for the page).
+        user_info = (
+            User.objects.exclude(
+                user_role_link_user__role__title__in=[RoleType.ENABLER.value, RoleType.MENTOR.value])
+            .select_related("wallet_user")
+            .prefetch_related(
+                "user_organization_link_user__org", "user_ig_link_user__ig"
+            )
+            .order_by('-wallet_user__karma')[:100]
+        )
+        return json.loads(json.dumps(UserLeaderboardSerializer(user_info, many=True).data))
 
 
 class LcCollegeAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc College.",
+        responses={200: OrgSerializer},
+    )
     def get(self, request):
         org_queryset = Organization.objects.filter(
             Q(org_type=OrganizationType.COLLEGE.value),
@@ -687,6 +958,11 @@ class LcCollegeAPI(APIView):
 
 
 class LcDistrictAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc District.",
+        responses={200: DistrictSerializer},
+    )
     def get(self, request):
         district = District.objects.filter(zone__state_id=request.query_params.get("state_id"))
         
@@ -699,6 +975,11 @@ class LcDistrictAPI(APIView):
         ).get_success_response()
 
 class LcStateAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc State.",
+        responses={200: StateSerializer},
+    )
     def get(self, request):
         
         state = State.objects.filter(country_id=request.query_params.get("country_id"))
@@ -712,6 +993,11 @@ class LcStateAPI(APIView):
 
 
 class LcCountryAPI(APIView):
+    @extend_schema(
+        tags=['Common'],
+        description="Retrieve Lc Country.",
+        responses={200: CountrySerializer},
+    )
     def get(self, request):
         countries = Country.objects.all()
 
